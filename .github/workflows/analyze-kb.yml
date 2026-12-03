@@ -134,67 +134,78 @@ jobs:
             exit 1
           fi
           echo "DSC: $dsc"
+          mkdir -p "${RUNNER_TEMP}/ext"
+          echo "Extracting UIKitCore from DSC..."
+          ipsw dyld extract "$dsc" UIKitCore --output "${RUNNER_TEMP}/ext"
+          uikit="$(find "${RUNNER_TEMP}/ext" -name 'UIKitCore' -type f | head -n 1)"
+          ls -lh "$uikit"
 
-          python3 - "$dsc" > kb-analysis.txt <<'PY'
+          python3 - "$uikit" > kb-analysis.txt <<'PY'
           import re, subprocess, sys
 
-          dsc = sys.argv[1]
+          uikit = sys.argv[1]
 
-          def run(args, allow_fail=True):
+          def run(args):
               p = subprocess.run(args, capture_output=True, text=True)
-              if p.returncode != 0 and not allow_fail:
-                  raise RuntimeError(f"{args} failed: {p.stderr}")
               return p.stdout + (("\n[stderr] " + p.stderr) if p.stderr.strip() else "")
 
-          print("=== 1. UIKitCore & TextInputUI info ===")
-          for img in ("UIKitCore", "TextInputUI", "TextInput"):
-              out = run(["ipsw", "dyld", "macho", dsc, img])
-              for l in out.splitlines():
-                  if any(k in l for k in ("UUID", "__TEXT", "LC_ID_DYLIB")):
-                      print(f"[{img}] {l}")
+          print("=== 1. UIKitCore UUID & segments ===", flush=True)
+          print(run(["otool", "-l", uikit])[:3500])
 
-          print("\n=== 2. Search UIKitCore symbols for keyboard sizing / layout / traits ===")
-          syms = run(["ipsw", "dyld", "symaddr", dsc, "--image", "UIKitCore", "--all"])
-          patterns = [
-              r"UIKeyboard\s+defaultSize",
-              r"UIKeyboard\s+sizeFor",
-              r"UIKeyboardImpl\s+sizeFor",
-              r"UIKeyboardImpl\s+defaultSize",
-              r"UIKeyboardGet.*Name",
-              r"UIKeyboardGet.*Layout",
-              r"UIKeyboardGet.*Size",
-              r"UIKB.*ScreenTraits",
-              r"UIKBTree.*layout",
-              r"UIKBTree.*keyboard",
-              r"UIKeyboardLayoutStar.*showKeyboard",
-              r"UIKeyboardLayoutStar.*setKeyboardName",
-              r"UIKeyboardLayoutStar.*baseKeyplane",
-              r"KBLayouts_iPad",
-              r"UIKeyboardSceneDelegate.*keyboardSize",
-              r"UIInputWindowController.*keyboard",
-              r"UIKeyboard.*Wildcat",
-              r"UIKeyboardSizeFor",
-              r"keyboardScreenReference",
-              r"KBStar",
-              r"UIKBGet",
-          ]
-          rx = re.compile("|".join(patterns), re.IGNORECASE)
-          sym_map = {}
-          for l in syms.splitlines():
-              m = re.match(r"^(0x[0-9a-fA-F]+):\s+(.+?)(?:\s+\(.+\))?$", l.strip())
-              if m:
-                  sym_map[m.group(2).strip()] = m.group(1)
-              if rx.search(l):
-                  print(l)
+          print("=== 2. Load symbol table via nm -n ===", flush=True)
+          nm_out = run(["nm", "-n", uikit])
+          syms = []
+          for l in nm_out.splitlines():
+              parts = l.split(None, 2)
+              if len(parts) == 3 and len(parts[0]) >= 8:
+                  try:
+                      addr = int(parts[0], 16)
+                      syms.append((addr, parts[1], parts[2]))
+                  except ValueError:
+                      pass
+          syms.sort()
+          print(f"Total symbols: {len(syms)}", flush=True)
 
-          def disass(sym):
-              print(f"\n--- DISASS {sym} ---")
-              out = run(["ipsw", "dyld", "disass", dsc, "--symbol", sym])
-              if not out.strip() or "failed" in out.lower() or "not found" in out.lower():
-                  if sym in sym_map:
-                      out = run(["ipsw", "dyld", "disass", dsc, "--vaddr", sym_map[sym]])
+          # Map symbol -> (start, end)
+          sym_ranges = {}
+          for i, (addr, typ, name) in enumerate(syms):
+              if typ.lower() == "t":
+                  end = addr + 0x400
+                  for j in range(i + 1, min(i + 20, len(syms))):
+                      if syms[j][0] > addr and syms[j][1].lower() == "t":
+                          end = min(syms[j][0], addr + 0x1000)
+                          break
+                  sym_ranges[name] = (addr, end)
+
+          print("\n=== 3. Matching keyboard symbols ===", flush=True)
+          rx = re.compile(
+              r"UIKeyboard\s+(?:defaultSize|sizeFor)|UIKeyboardImpl\s+(?:sizeFor|defaultSize|updateLayout|setDelegate)|"
+              r"UIKeyboardGet|UIKBScreenTraits|UIKeyboardLayoutStar\s+(?:showKeyboard|setKeyboardName|baseKeyplane|setLayoutTag)|"
+              r"UIKBTree\s+(?:layout|keyboard|keyplane|subtreeWithName)|KBLayouts|KBStar|UIKBGet|Wildcat|keyboardScreenReference",
+              re.IGNORECASE,
+          )
+          for addr, typ, name in syms:
+              if rx.search(name):
+                  print(f"0x{addr:x} {typ} {name}")
+
+          def disass_range(name, start, end):
+              print(f"\n--- DISASS {name} (0x{start:x}..0x{end:x}) ---", flush=True)
+              out = run(["xcrun", "objdump", "-d", "--macho", "--symbolize-operands",
+                         f"--start-address=0x{start:x}", f"--stop-address=0x{end:x}", uikit])
               print(out[:14000])
               return out
+
+          def find_and_disass(query):
+              for k in (query, "_" + query):
+                  if k in sym_ranges:
+                      s, e = sym_ranges[k]
+                      return disass_range(k, s, e)
+              # substring match
+              for k, (s, e) in sym_ranges.items():
+                  if query in k:
+                      return disass_range(k, s, e)
+              print(f"\n--- NOT FOUND: {query} ---", flush=True)
+              return ""
 
           targets = [
               "+[UIKeyboard defaultSizeForInterfaceOrientation:]",
@@ -216,28 +227,23 @@ jobs:
           ]
           called = set()
           for t in targets:
-              out = disass(t)
-              for m in re.finditer(r"\b(?:bl|b)\s+0x[0-9a-f]+\s*;\s*([^\n]+)", out):
-                  callee = m.group(1).strip().split(" ")[0]
-                  if callee.startswith("_"):
-                      if any(k in callee for k in ("UIKeyboard", "UIKB", "Size", "Screen", "Traits", "Layout", "Keyplane", "Wildcat", "Pad")):
-                          called.add(callee)
-              for m in re.finditer(r"([+-]\[(?:UIKeyboard|UIKB)[^\]]+\])", out):
-                  c = m.group(1)
-                  if any(k in c for k in ("Size", "size", "Traits", "traits", "Layout", "layout", "KBStar", "Name", "Reference", "Screen", "Wildcat", "Pad")):
+              out = find_and_disass(t)
+              for m in re.finditer(r"##\s*([^\n]+)", out):
+                  c = m.group(1).strip()
+                  if any(k in c for k in ("UIKeyboard", "UIKB", "Size", "Screen", "Traits", "Layout", "Keyplane", "Wildcat", "Pad")):
                       called.add(c)
+              for m in re.finditer(r"\b(?:bl|b)\s+0x([0-9a-f]+)", out):
+                  a = int(m.group(1), 16)
+                  for name, (s, e) in sym_ranges.items():
+                      if s == a:
+                          called.add(name)
+                          break
 
-          print("\n=== 3. Auto-discovered callees from disass ===")
-          for c in sorted(called)[:40]:
-              if c not in targets:
-                  disass(c)
-
-          print("\n=== 4. Search TextInputUI symbols & KBLayouts strings ===")
-          print(run(["ipsw", "dyld", "str", dsc, "KBLayouts_iPad"])[:4000])
-          ti_syms = run(["ipsw", "dyld", "symaddr", dsc, "--image", "TextInputUI", "--all"])
-          for l in ti_syms.splitlines():
-              if any(k in l for k in ("Layout", "Size", "Screen", "Traits", "KBLayouts", "Wildcat", "iPad")):
-                  print(l)
+          print("\n=== 4. Auto-discovered callees ===", flush=True)
+          for c in sorted(called):
+              if c not in targets and c in sym_ranges:
+                  s, e = sym_ranges[c]
+                  disass_range(c, s, e)
           PY
 
           ls -lh kb-analysis.txt
