@@ -22,6 +22,12 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
           "${RUNNER_TEMP}/bin/ipsw" version
 
+      - name: python dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --disable-pip-version-check pyhpke \
+            || python3 -m pip install --break-system-packages --disable-pip-version-check pyhpke
+
       - name: fetch Cryptex1,SystemOS (22H374 dyld_shared_cache)
         run: |
           set -euo pipefail
@@ -29,11 +35,18 @@ jobs:
             --remote --only 'Cryptex1,SystemOS' \
             --output-dir "${RUNNER_TEMP}/ipsw-dsc"
           ls -lh "${RUNNER_TEMP}/ipsw-dsc/components"
+          aea="$(find "${RUNNER_TEMP}/ipsw-dsc/components" -name '*.dmg.aea' | head -n 1)"
+          if [ -n "$aea" ]; then
+            python3 scripts/decrypt-ipados18-aea.py --input "$aea" --output "${RUNNER_TEMP}/ipsw-dsc/systemos.dmg"
+            rm -f "$aea"
+          fi
+          ls -lh "${RUNNER_TEMP}/ipsw-dsc"
 
       - name: mount and disassemble UIKitCore keyboard sizing & layout
         run: |
           set -euo pipefail
-          dmg="$(find "${RUNNER_TEMP}/ipsw-dsc/components" -name '*.dmg' | head -n 1)"
+          dmg="${RUNNER_TEMP}/ipsw-dsc/systemos.dmg"
+          [ -f "$dmg" ] || dmg="$(find "${RUNNER_TEMP}/ipsw-dsc/components" -name '*.dmg' | head -n 1)"
           echo "Mounting $dmg"
           mnt="${RUNNER_TEMP}/dsc-mnt"
           mkdir -p "$mnt"
@@ -127,7 +140,9 @@ jobs:
               if c not in targets:
                   disass(c)
 
-          print("\n=== 4. Search TextInputUI symbols ===")
+          print("\n=== 4. Search TextInputUI symbols & UIKitCore KBLayouts_iPad strings ===")
+          print(run(["ipsw", "dyld", "str", dsc, "--image", "UIKitCore", "KBLayouts"]))
+          print(run(["ipsw", "dyld", "str", dsc, "--image", "UIKitCore", "Wildcat"]))
           ti_syms = run(["ipsw", "dyld", "symaddr", dsc, "--image", "TextInputUI", "--all"])
           for l in ti_syms.splitlines():
               if any(k in l for k in ("Layout", "Size", "Screen", "Traits", "KBLayouts", "Wildcat", "iPad")):
