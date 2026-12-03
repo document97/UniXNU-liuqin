@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   analyze-kb:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +66,7 @@ jobs:
           pos = 0
           while pos < len(cd):
               assert cd[pos:pos+4] == b"PK\x01\x02"
-              comp_method, _, _, _, comp_sz, uncomp_sz, fn_len, ex_len, cm_len = struct.unpack_from("<HHHHIIIHH", cd, pos + 10)
+              comp_method, _, _, _, comp_sz, uncomp_sz, fn_len, ex_len, cm_len = struct.unpack_from("<HHHIIIHHH", cd, pos + 10)
               lho = struct.unpack_from("<I", cd, pos + 42)[0]
               fn = cd[pos+46:pos+46+fn_len].decode("utf-8", "replace")
               extra = cd[pos+46+fn_len:pos+46+fn_len+ex_len]
