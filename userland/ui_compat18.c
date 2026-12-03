@@ -1186,7 +1186,8 @@ static void compositor_image(const struct mach_header *header,intptr_t slide)
     stui_phone_image(header,slide);
     wallpaper_resource_policy();
     container_persona_policy();
-    if(phone_ui_process){keyboard_touch_policy();keyboard_traits_policy();}
+    if(phone_ui_process)keyboard_touch_policy();
+    keyboard_traits_policy();
     springboard_platform_policy();
     springboard_setup_policy();
     launchservices_directories();
@@ -1949,8 +1950,11 @@ static bool keyboard_screen_adapter_installed;
 static bool keyboard_traits_adapter_installed;
 static bool keyboard_size_adapter_installed;
 static bool keyboard_tui_adapter_installed;
-static int keyboard_ipad_mode; /* 1=TUI+size native-width 900, 2=834x1194, 3=TUI+UIKBScreenTraits+UIScreen ref 810x1080 */
+static bool keyboard_derived_adapter_installed;
+static int keyboard_ipad_mode; /* 1=UIKBDerivedKeyboard+TUI native-width 900, 2=834x1194, 3=UIKBScreenTraits+UIScreen ref 810x1080 */
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
+static IMP kb_sm_hw_original,kb_sm_min_original;
+static IMP kb_derived_set_size_original,kb_derived_get_size_original;
 static IMP kb_update_layout_original,kb_set_delegate_original,kb_set_delegate_force_original;
 static IMP kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
 static IMP kb_traits_bounds_original,kb_traits_ref_size_original,kb_traits_set_bounds_original;
@@ -1959,7 +1963,7 @@ static IMP kb_traits_avb_original,kb_traits_set_avb_original;
 static IMP kb_def_size_original,kb_size_orient_original,kb_size_ign_original,kb_size_del_original;
 static IMP kb_tui_layout_class_original,kb_tui_fac_suffix_original,kb_tui_fac_prefix_original;
 static IMP kb_tui_ser_suffix_original,kb_tui_ser_prefix_original;
-static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged,kb_ref_size_logged,kb_tui_logged;
+static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged,kb_ref_size_logged,kb_tui_logged,kb_derived_logged;
 static void keyboard_inputui_diag(void *unused);
 static void kb_dump_traits_methods(void);
 static void keyboard_inputui_diag_views(id wins);
@@ -2129,11 +2133,55 @@ static id kb_tui_ser_prefix_hook(id self,SEL selector,float w,BOOL edge)
     return ((id(*)(id,SEL,float,BOOL))kb_tui_ser_prefix_original)(self,selector,mw,edge);
 }
 
+static CGSize kb_derived_fix_size(CGSize sz,const char *tag)
+{
+    if(sz.width>=500.0 && sz.height>=0.0 && sz.height<=40.0) {
+        CGSize fixed={sz.width,-1.0};
+        if(__atomic_fetch_add(&kb_derived_logged,1,__ATOMIC_RELAXED)<8) {
+            char line[160];
+            snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard %s %.0fx%.0f -> %.0fx-1\n",
+                getprogname(),tag,sz.width,sz.height,fixed.width);
+            kb_console_log(line);
+        }
+        return fixed;
+    }
+    return sz;
+}
+static void kb_derived_set_size_hook(id self,SEL selector,CGSize sz)
+{
+    ((void(*)(id,SEL,CGSize))kb_derived_set_size_original)(self,selector,kb_derived_fix_size(sz,"set"));
+}
+static CGSize kb_derived_get_size_hook(id self,SEL selector)
+{
+    return kb_derived_fix_size(((CGSize(*)(id,SEL))kb_derived_get_size_original)(self,selector),"get");
+}
+
 static void keyboard_traits_policy(void)
 {
     int mode=kb_detect_ipad_mode();
     if(!mode)return;
     keyboard_ipad_mode=mode;
+    if(!keyboard_derived_adapter_installed) {
+        Class drv=objc_lookUpClass("UIKBDerivedKeyboard");
+        if(drv) {
+            unsigned dh=0;
+            Method m=class_getInstanceMethod(drv,sel_registerName("setKeyboardSize:"));
+            if(!kb_derived_set_size_original && method_abi(m,"v",1,"{")) {
+                kb_derived_set_size_original=method_setImplementation(m,(IMP)kb_derived_set_size_hook);dh++;
+            }
+            m=class_getInstanceMethod(drv,sel_registerName("keyboardSize"));
+            if(!kb_derived_get_size_original && method_abi(m,"{",0,"")) {
+                kb_derived_get_size_original=method_setImplementation(m,(IMP)kb_derived_get_size_hook);dh++;
+            }
+            if(dh) {
+                keyboard_derived_adapter_installed=true;
+                char line[160];
+                snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard height-fix mode=%d hooked=%u\n",
+                    getprogname(),mode,dh);
+                kb_console_log(line);
+            }
+        }
+    }
     if(!keyboard_tui_adapter_installed) {
         unsigned th=0,tmask=0;
         Class kp=objc_lookUpClass("TUIKeyplane");
@@ -2276,12 +2324,27 @@ static BOOL kb_no_min_scene(id self,SEL selector)
         fprintf(stderr,"Pong keyboard[%s]: -[UIKeyboardSceneDelegate isMinimized] orig=%d -> 0\n",getprogname(),(int)orig);
     return NO;
 }
+static BOOL kb_no_hw_sm(id self,SEL selector)
+{
+    BOOL orig=((BOOL(*)(id,SEL))kb_sm_hw_original)(self,selector);
+    if(orig && __atomic_fetch_add(&kb_hw_logged,1,__ATOMIC_RELAXED)<12)
+        fprintf(stderr,"Pong keyboard[%s]: -[_UIKeyboardStateManager isInHardwareKeyboardMode] orig=%d -> 0\n",getprogname(),(int)orig);
+    return NO;
+}
+static BOOL kb_no_min_sm(id self,SEL selector)
+{
+    BOOL orig=((BOOL(*)(id,SEL))kb_sm_min_original)(self,selector);
+    if(orig && __atomic_fetch_add(&kb_hw_logged,1,__ATOMIC_RELAXED)<12)
+        fprintf(stderr,"Pong keyboard[%s]: -[_UIKeyboardStateManager isMinimized] orig=%d -> 0\n",getprogname(),(int)orig);
+    return NO;
+}
 static void keyboard_touch_policy(void)
 {
     if(keyboard_hw_policy_installed || boot_option("pong_hw_kbd=1"))return;
     Class kb=objc_lookUpClass("UIKeyboard");
     Class impl=objc_lookUpClass("UIKeyboardImpl");
     Class scene=objc_lookUpClass("UIKeyboardSceneDelegate");
+    Class sm=objc_lookUpClass("_UIKeyboardStateManager");
     if(!kb && !impl)return;
     unsigned installed=0;
     Method m=kb?class_getClassMethod(kb,sel_registerName("isInHardwareKeyboardMode")):NULL;
@@ -2299,6 +2362,14 @@ static void keyboard_touch_policy(void)
     m=scene?class_getInstanceMethod(scene,sel_registerName("isMinimized")):NULL;
     if(!kb_scene_min_original && method_abi(m,"Bc",0,"")) {
         kb_scene_min_original=method_setImplementation(m,(IMP)kb_no_min_scene);installed++;
+    }
+    m=sm?class_getInstanceMethod(sm,sel_registerName("isInHardwareKeyboardMode")):NULL;
+    if(!kb_sm_hw_original && method_abi(m,"Bc",0,"")) {
+        kb_sm_hw_original=method_setImplementation(m,(IMP)kb_no_hw_sm);installed++;
+    }
+    m=sm?class_getInstanceMethod(sm,sel_registerName("isMinimized")):NULL;
+    if(!kb_sm_min_original && method_abi(m,"Bc",0,"")) {
+        kb_sm_min_original=method_setImplementation(m,(IMP)kb_no_min_sm);installed++;
     }
     if(installed) {
         keyboard_hw_policy_installed=true;
