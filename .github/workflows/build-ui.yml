@@ -13,8 +13,8 @@ on:
         default: '176528'
         required: false
       runner:
-        description: macOS runner label (macos-14 or macos-15)
-        default: 'macos-14'
+        description: macOS runner label (macos-15-intel or macos-15)
+        default: 'macos-15-intel'
         required: false
 
 permissions:
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-ui:
-    runs-on: ${{ inputs.runner || 'macos-14' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
