@@ -70,6 +70,7 @@ static void launchservices_directories(void);
 static void installd_directory(void);
 static void pluginkit_directory(void);
 static void keyboard_touch_policy(void);
+static void keyboard_traits_policy(void);
 static void phone_selector_image(const struct mach_header *,intptr_t);
 static void phone_gestalt_image(const struct mach_header *,intptr_t);
 static void phone_repair_actual_bar(void *);
@@ -132,15 +133,17 @@ static id poster_jetsam_properties(id self,SEL selector,int pid,id identity,id b
     Method label=identity?class_getInstanceMethod(object_getClass(identity),label_query):NULL;
     if(method_abi(label,"@",0,"")) {
         id value=((id(*)(id,SEL))objc_msgSend)(identity,label_query);
-        if(value && CFEqual((CFTypeRef)value,CFSTR("com.apple.PosterBoard"))) {
+        if(value && (CFEqual((CFTypeRef)value,CFSTR("com.apple.PosterBoard")) ||
+                     CFEqual((CFTypeRef)value,CFSTR("com.apple.InputUI")))) {
             id view=((id(*)(id,SEL))objc_msgSend)((id)poster_jetsam_identity,sel_registerName("new"));
             if(view) {
                 objc_setAssociatedObject(view,&poster_jetsam_source_key,identity,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 id result=((id(*)(id,SEL,int,id,id,BOOL))poster_jetsam_original)(self,selector,pid,view,bundle,platform);
                 ((void(*)(id,SEL))objc_msgSend)(view,sel_registerName("release"));
                 static unsigned reported;
-                if(__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<3)
-                    fprintf(stderr,"Pong Poster18: native Angel memory policy selected for PosterBoard\n");
+                if(__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<6)
+                    fprintf(stderr,"Pong Poster18: native Angel memory policy selected for %s\n",
+                        CFEqual((CFTypeRef)value,CFSTR("com.apple.InputUI"))?"InputUI":"PosterBoard");
                 return result;
             }
         }
@@ -1183,7 +1186,7 @@ static void compositor_image(const struct mach_header *header,intptr_t slide)
     stui_phone_image(header,slide);
     wallpaper_resource_policy();
     container_persona_policy();
-    if(phone_ui_process)keyboard_touch_policy();
+    if(phone_ui_process){keyboard_touch_policy();keyboard_traits_policy();}
     springboard_platform_policy();
     springboard_setup_policy();
     launchservices_directories();
@@ -1942,24 +1945,72 @@ static bool keyboard_native_scheduled;
 static bool keyboard_phone_installed;
 static bool keyboard_hw_policy_installed;
 static bool keyboard_diag_scheduled;
-static bool keyboard_screen810_installed;
+static bool keyboard_screen_adapter_installed;
+static bool keyboard_traits_adapter_installed;
+static int keyboard_ipad_mode; /* 1=810x1080, 2=834x1194, 3=810x1080+bounds */
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
-static IMP kb_update_layout_original,kb_set_delegate_original,kb_screen_bounds_original;
+static IMP kb_update_layout_original,kb_set_delegate_original;
+static IMP kb_screen_bounds_original,kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
+static IMP kb_traits_bounds_original,kb_traits_ref_original,kb_traits_set_bounds_original;
 static unsigned kb_hw_logged,kb_event_diag_count;
 static void keyboard_inputui_diag(void *unused);
 
-static CGRect kb_screen_bounds_810(id self,SEL selector)
+static int kb_detect_ipad_mode(void)
 {
-    CGRect orig=((CGRect(*)(id,SEL))kb_screen_bounds_original)(self,selector);
-    if(orig.size.width==900.0 && orig.size.height==1440.0) {
-        CGRect r={{0.0,0.0},{810.0,1080.0}};
-        return r;
+    if(boot_option("pong_kb_ipad810=2"))return 2;
+    if(boot_option("pong_kb_ipad810=3"))return 3;
+    if(boot_option("pong_kb_ipad810=1"))return 1;
+    return 0;
+}
+static CGRect kb_map_rect(CGRect orig,bool native_px)
+{
+    double tw=keyboard_ipad_mode==2?834.0:810.0;
+    double th=keyboard_ipad_mode==2?1194.0:1080.0;
+    double rw=native_px?1800.0:900.0,rh=native_px?2880.0:1440.0;
+    if(native_px){tw*=2.0;th*=2.0;}
+    if(orig.size.width==rw && orig.size.height==rh) {
+        CGRect r={{0.0,0.0},{tw,th}};return r;
     }
-    if(orig.size.width==1440.0 && orig.size.height==900.0) {
-        CGRect r={{0.0,0.0},{1080.0,810.0}};
-        return r;
+    if(orig.size.width==rh && orig.size.height==rw) {
+        CGRect r={{0.0,0.0},{th,tw}};return r;
     }
     return orig;
+}
+static CGRect kb_screen_bounds_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_screen_bounds_original)(self,selector),false); }
+static CGRect kb_screen_ref_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_screen_ref_original)(self,selector),false); }
+static CGRect kb_screen_unj_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_screen_unj_original)(self,selector),false); }
+static CGRect kb_screen_main_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_screen_main_original)(self,selector),false); }
+static CGRect kb_screen_nat_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_screen_nat_original)(self,selector),true); }
+static CGRect kb_traits_bounds_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_traits_bounds_original)(self,selector),false); }
+static CGRect kb_traits_ref_hook(id self,SEL selector)
+{ return kb_map_rect(((CGRect(*)(id,SEL))kb_traits_ref_original)(self,selector),false); }
+static void kb_traits_set_bounds_hook(id self,SEL selector,CGRect rect)
+{ ((void(*)(id,SEL,CGRect))kb_traits_set_bounds_original)(self,selector,kb_map_rect(rect,false)); }
+static void keyboard_traits_policy(void)
+{
+    if(keyboard_traits_adapter_installed)return;
+    int mode=kb_detect_ipad_mode();
+    if(!mode)return;
+    Class cls=objc_lookUpClass("UIKBScreenTraits");
+    if(!cls)return;
+    keyboard_ipad_mode=mode;
+    unsigned hooked=0;
+    Method m=class_getInstanceMethod(cls,sel_registerName("bounds"));
+    if(method_abi(m,"{",0,"")){kb_traits_bounds_original=method_setImplementation(m,(IMP)kb_traits_bounds_hook);hooked++;}
+    m=class_getInstanceMethod(cls,sel_registerName("keyboardScreenReferenceBounds"));
+    if(method_abi(m,"{",0,"")){kb_traits_ref_original=method_setImplementation(m,(IMP)kb_traits_ref_hook);hooked++;}
+    m=class_getInstanceMethod(cls,sel_registerName("setBounds:"));
+    if(method_abi(m,"v",1,"{")){kb_traits_set_bounds_original=method_setImplementation(m,(IMP)kb_traits_set_bounds_hook);hooked++;}
+    if(hooked) {
+        keyboard_traits_adapter_installed=true;
+        fprintf(stderr,"Pong keyboard[%s]: UIKBScreenTraits mode=%d hooked=%u\n",getprogname(),mode,hooked);
+    }
 }
 static void kb_schedule_event_diag(const char *tag)
 {
@@ -2036,6 +2087,7 @@ static void keyboard_touch_policy(void)
         keyboard_hw_policy_installed=true;
         fprintf(stderr,"Pong keyboard[%s]: touch keyboard policy installed hooks=%u\n",getprogname(),installed);
     }
+    keyboard_traits_policy();
 }
 static void keyboard_inputui_diag(void *unused)
 {
@@ -2277,14 +2329,30 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
 {
     container_persona_policy();
     keyboard_touch_policy();
+    keyboard_traits_policy();
     keyboard_native_image(header,slide);
-    if(!keyboard_screen810_installed && boot_option("pong_kb_ipad810=1")) {
+    int mode=kb_detect_ipad_mode();
+    if(!keyboard_screen_adapter_installed && mode) {
         Class scr=objc_lookUpClass("UIScreen");
-        Method bm=scr?class_getInstanceMethod(scr,sel_registerName("bounds")):NULL;
-        if(method_abi(bm,"{",0,"")) {
-            kb_screen_bounds_original=method_setImplementation(bm,(IMP)kb_screen_bounds_810);
-            keyboard_screen810_installed=true;
-            fprintf(stderr,"Pong keyboard[InputUI]: UIScreen.bounds adapted to 810x1080\n");
+        if(scr) {
+            keyboard_ipad_mode=mode;
+            unsigned hooked=0;
+            Method m=class_getInstanceMethod(scr,sel_registerName("_referenceBounds"));
+            if(method_abi(m,"{",0,"")){kb_screen_ref_original=method_setImplementation(m,(IMP)kb_screen_ref_hook);hooked++;}
+            m=class_getInstanceMethod(scr,sel_registerName("_unjailedReferenceBounds"));
+            if(method_abi(m,"{",0,"")){kb_screen_unj_original=method_setImplementation(m,(IMP)kb_screen_unj_hook);hooked++;}
+            m=class_getInstanceMethod(scr,sel_registerName("_mainSceneReferenceBounds"));
+            if(method_abi(m,"{",0,"")){kb_screen_main_original=method_setImplementation(m,(IMP)kb_screen_main_hook);hooked++;}
+            m=class_getInstanceMethod(scr,sel_registerName("nativeBounds"));
+            if(method_abi(m,"{",0,"")){kb_screen_nat_original=method_setImplementation(m,(IMP)kb_screen_nat_hook);hooked++;}
+            if(mode==3) {
+                m=class_getInstanceMethod(scr,sel_registerName("bounds"));
+                if(method_abi(m,"{",0,"")){kb_screen_bounds_original=method_setImplementation(m,(IMP)kb_screen_bounds_hook);hooked++;}
+            }
+            if(hooked) {
+                keyboard_screen_adapter_installed=true;
+                fprintf(stderr,"Pong keyboard[InputUI]: UIScreen ref adapter mode=%d hooked=%u\n",mode,hooked);
+            }
         }
     }
     if(!keyboard_diag_scheduled && objc_lookUpClass("UIKeyboardImpl")) {

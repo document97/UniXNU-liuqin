@@ -1,0 +1,63 @@
+name: build-ui-dylib
+
+# Fast (~30-45s) standalone builder for libpong-ui18.dylib only.
+# No brew installs, no IPSW downloads, no XNU/UEFI compilation.
+# Output is uploaded to the rolling release `ui-dylib-latest` so the local
+# boot image overlay slot (0x3225e0, <=176528 B) can be patched in 1 second.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_bytes:
+        description: Maximum allowed dylib size to fit the existing kernel overlay slot
+        default: '176528'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-ui:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: compile libpong-ui18.dylib
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p out
+          xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 \
+            -isysroot "${sdk}" -Oz -fblocks -dynamiclib -Wall -Wextra -Werror \
+            -Wl,-no_fixup_chains -install_name /pong/libpong-ui18.dylib \
+            -framework CoreFoundation -framework CoreGraphics -lobjc \
+            userland/ui_compat18.c \
+            userland/settings_compat18.c \
+            userland/boot_snapshot18.c \
+            userland/touch.c \
+            userland/sileo_spawn.c \
+            -o out/libpong-ui18.dylib
+          codesign --force --sign - --pagesize 4096 out/libpong-ui18.dylib
+          size="$(stat -f%z out/libpong-ui18.dylib)"
+          max="${{ inputs.max_bytes }}"
+          echo "Built out/libpong-ui18.dylib: ${size} bytes (limit ${max})"
+          shasum -a 256 out/libpong-ui18.dylib
+          if [ "${size}" -gt "${max}" ]; then
+            echo "::error::libpong-ui18.dylib (${size} B) exceeds local overlay slot (${max} B)"
+            exit 1
+          fi
+      - name: publish rolling release ui-dylib-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view ui-dylib-latest >/dev/null 2>&1; then
+            gh release create ui-dylib-latest out/libpong-ui18.dylib \
+              --title "libpong-ui18.dylib (rolling fast build)" \
+              --notes "Open-source userland UI adapter compiled from userland/*.c (zero Apple/vendor binaries)." \
+              --prerelease
+          else
+            gh release upload ui-dylib-latest out/libpong-ui18.dylib --clobber
+          fi
