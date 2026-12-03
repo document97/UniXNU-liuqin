@@ -1951,13 +1951,14 @@ static bool keyboard_size_adapter_installed;
 static bool keyboard_fbs_adapter_installed;
 static int keyboard_ipad_mode; /* 1=810x1080 ref, 2=834x1194 full, 3=810x1080 full */
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
-static IMP kb_update_layout_original,kb_set_delegate_original;
+static IMP kb_update_layout_original,kb_set_delegate_original,kb_set_delegate_force_original;
 static IMP kb_screen_bounds_original,kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
-static IMP kb_traits_bounds_original,kb_traits_ref_original,kb_traits_set_bounds_original;
-static IMP kb_traits_kw_original,kb_traits_set_kw_original,kb_traits_sw_original;
+static IMP kb_traits_bounds_original,kb_traits_ref_size_original,kb_traits_set_bounds_original;
+static IMP kb_traits_kw_original,kb_traits_set_kw_original,kb_traits_avw_original,kb_traits_set_avw_original;
+static IMP kb_traits_avb_original,kb_traits_set_avb_original;
 static IMP kb_def_size_original,kb_size_orient_original,kb_size_ign_original,kb_size_del_original;
 static IMP kb_fbs_bounds_original,kb_fbs_px_original,kb_cad_bounds_original,kb_cad_frame_original;
-static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged;
+static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged,kb_ref_size_logged;
 static void keyboard_inputui_diag(void *unused);
 static void kb_dump_traits_methods(void);
 static void keyboard_inputui_diag_views(id wins);
@@ -2042,16 +2043,32 @@ static CGRect kb_screen_nat_hook(id self,SEL selector)
 { return kb_map_rect_any(((CGRect(*)(id,SEL))kb_screen_nat_original)(self,selector)); }
 static CGRect kb_traits_bounds_hook(id self,SEL selector)
 { return kb_map_rect_any(((CGRect(*)(id,SEL))kb_traits_bounds_original)(self,selector)); }
-static CGRect kb_traits_ref_hook(id self,SEL selector)
-{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_traits_ref_original)(self,selector)); }
+static CGSize kb_traits_ref_size_hook(id self,SEL selector)
+{
+    CGSize orig=((CGSize(*)(id,SEL))kb_traits_ref_size_original)(self,selector);
+    CGSize mapped=kb_map_size_any(orig);
+    if(__atomic_fetch_add(&kb_ref_size_logged,1,__ATOMIC_RELAXED)<6) {
+        char line[160];
+        snprintf(line,sizeof(line),"Pong keyboard[%s]: keyboardScreenReferenceSize %.0fx%.0f -> %.0fx%.0f\n",
+            getprogname(),orig.width,orig.height,mapped.width,mapped.height);
+        kb_console_log(line);
+    }
+    return mapped;
+}
 static void kb_traits_set_bounds_hook(id self,SEL selector,CGRect rect)
 { ((void(*)(id,SEL,CGRect))kb_traits_set_bounds_original)(self,selector,kb_map_rect_any(rect)); }
 static double kb_traits_kw_hook(id self,SEL selector)
 { return kb_map_dim(((double(*)(id,SEL))kb_traits_kw_original)(self,selector)); }
 static void kb_traits_set_kw_hook(id self,SEL selector,double w)
 { ((void(*)(id,SEL,double))kb_traits_set_kw_original)(self,selector,kb_map_dim(w)); }
-static double kb_traits_sw_hook(id self,SEL selector)
-{ return kb_map_dim(((double(*)(id,SEL))kb_traits_sw_original)(self,selector)); }
+static double kb_traits_avw_hook(id self,SEL selector)
+{ return kb_map_dim(((double(*)(id,SEL))kb_traits_avw_original)(self,selector)); }
+static void kb_traits_set_avw_hook(id self,SEL selector,double w)
+{ ((void(*)(id,SEL,double))kb_traits_set_avw_original)(self,selector,kb_map_dim(w)); }
+static CGRect kb_traits_avb_hook(id self,SEL selector)
+{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_traits_avb_original)(self,selector)); }
+static void kb_traits_set_avb_hook(id self,SEL selector,CGRect r)
+{ ((void(*)(id,SEL,CGRect))kb_traits_set_avb_original)(self,selector,kb_map_rect_any(r)); }
 static CGRect kb_fbs_bounds_hook(id self,SEL selector)
 { return kb_map_rect_any(((CGRect(*)(id,SEL))kb_fbs_bounds_original)(self,selector)); }
 static CGSize kb_fbs_px_hook(id self,SEL selector)
@@ -2072,16 +2089,22 @@ static void keyboard_traits_policy(void)
             unsigned hooked=0,mask=0;
             Method m=class_getInstanceMethod(cls,sel_registerName("bounds"));
             if(method_abi(m,"{",0,"")){kb_traits_bounds_original=method_setImplementation(m,(IMP)kb_traits_bounds_hook);hooked++;mask|=1;}
-            m=class_getInstanceMethod(cls,sel_registerName("keyboardScreenReferenceBounds"));
-            if(method_abi(m,"{",0,"")){kb_traits_ref_original=method_setImplementation(m,(IMP)kb_traits_ref_hook);hooked++;mask|=2;}
+            m=class_getInstanceMethod(cls,sel_registerName("keyboardScreenReferenceSize"));
+            if(method_abi(m,"{",0,"")){kb_traits_ref_size_original=method_setImplementation(m,(IMP)kb_traits_ref_size_hook);hooked++;mask|=2;}
             m=class_getInstanceMethod(cls,sel_registerName("setBounds:"));
             if(method_abi(m,"v",1,"{")){kb_traits_set_bounds_original=method_setImplementation(m,(IMP)kb_traits_set_bounds_hook);hooked++;mask|=4;}
             m=class_getInstanceMethod(cls,sel_registerName("keyboardWidth"));
             if(method_abi(m,"d",0,"")){kb_traits_kw_original=method_setImplementation(m,(IMP)kb_traits_kw_hook);hooked++;mask|=8;}
             m=class_getInstanceMethod(cls,sel_registerName("setKeyboardWidth:"));
             if(method_abi(m,"v",1,"d")){kb_traits_set_kw_original=method_setImplementation(m,(IMP)kb_traits_set_kw_hook);hooked++;mask|=16;}
-            m=class_getInstanceMethod(cls,sel_registerName("screenWidth"));
-            if(method_abi(m,"d",0,"")){kb_traits_sw_original=method_setImplementation(m,(IMP)kb_traits_sw_hook);hooked++;mask|=32;}
+            m=class_getInstanceMethod(cls,sel_registerName("assistantViewWidth"));
+            if(method_abi(m,"d",0,"")){kb_traits_avw_original=method_setImplementation(m,(IMP)kb_traits_avw_hook);hooked++;mask|=32;}
+            m=class_getInstanceMethod(cls,sel_registerName("setAssistantViewWidth:"));
+            if(method_abi(m,"v",1,"d")){kb_traits_set_avw_original=method_setImplementation(m,(IMP)kb_traits_set_avw_hook);hooked++;mask|=64;}
+            m=class_getInstanceMethod(cls,sel_registerName("assistantViewWindowBounds"));
+            if(method_abi(m,"{",0,"")){kb_traits_avb_original=method_setImplementation(m,(IMP)kb_traits_avb_hook);hooked++;mask|=128;}
+            m=class_getInstanceMethod(cls,sel_registerName("setAssistantViewWindowBounds:"));
+            if(method_abi(m,"v",1,"{")){kb_traits_set_avb_original=method_setImplementation(m,(IMP)kb_traits_set_avb_hook);hooked++;mask|=256;}
             if(hooked) {
                 keyboard_traits_adapter_installed=true;
                 char line[160];
@@ -2128,6 +2151,11 @@ static void kb_set_delegate_hook(id self,SEL selector,id delegate)
 {
     ((void(*)(id,SEL,id))kb_set_delegate_original)(self,selector,delegate);
     if(delegate)kb_schedule_event_diag("setDelegate");
+}
+static void kb_set_delegate_force_hook(id self,SEL selector,id delegate,BOOL force)
+{
+    ((void(*)(id,SEL,id,BOOL))kb_set_delegate_force_original)(self,selector,delegate,force);
+    if(delegate)kb_schedule_event_diag("setDelegate:force:");
 }
 
 static BOOL kb_no_hw_class(id self,SEL selector)
@@ -2515,9 +2543,13 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
         Method sd=class_getInstanceMethod(impl,sel_registerName("setDelegate:"));
         if(method_abi(sd,"v",1,"@"))
             kb_set_delegate_original=method_setImplementation(sd,(IMP)kb_set_delegate_hook);
+        Method sdf=class_getInstanceMethod(impl,sel_registerName("setDelegate:force:"));
+        if(method_abi(sdf,"v",2,"@B") || method_abi(sdf,"v",2,"@c"))
+            kb_set_delegate_force_original=method_setImplementation(sdf,(IMP)kb_set_delegate_force_hook);
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,45*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,75*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
     }
 }
 
