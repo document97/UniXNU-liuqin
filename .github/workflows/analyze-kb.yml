@@ -128,7 +128,11 @@ jobs:
           mnt="${RUNNER_TEMP}/dsc-mnt"
           mkdir -p "$mnt"
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
-          dsc="$(find "$mnt" -name 'dyld_shared_cache_arm64' | head -n 1)"
+          dsc="$(find "$mnt" -path '*/com.apple.dyld/dyld_shared_cache_arm64' | head -n 1)"
+          if [ -z "$dsc" ]; then
+            find "$mnt" -name 'dyld_shared_cache*'
+            exit 1
+          fi
           echo "DSC: $dsc"
 
           python3 - "$dsc" > kb-analysis.txt <<'PY'
@@ -143,11 +147,10 @@ jobs:
               return p.stdout + (("\n[stderr] " + p.stderr) if p.stderr.strip() else "")
 
           print("=== 1. UIKitCore & TextInputUI info ===")
-          print(run(["ipsw", "dyld", "info", dsc, "--dylibs"])[:4000])
           for img in ("UIKitCore", "TextInputUI", "TextInput"):
               out = run(["ipsw", "dyld", "macho", dsc, img])
               for l in out.splitlines():
-                  if any(k in l for k in ("UUID", "__TEXT", "LC_ID_DYLIB", "Load command")):
+                  if any(k in l for k in ("UUID", "__TEXT", "LC_ID_DYLIB")):
                       print(f"[{img}] {l}")
 
           print("\n=== 2. Search UIKitCore symbols for keyboard sizing / layout / traits ===")
@@ -172,18 +175,25 @@ jobs:
               r"UIKeyboard.*Wildcat",
               r"UIKeyboardSizeFor",
               r"keyboardScreenReference",
+              r"KBStar",
+              r"UIKBGet",
           ]
           rx = re.compile("|".join(patterns), re.IGNORECASE)
-          matched_syms = []
+          sym_map = {}
           for l in syms.splitlines():
+              m = re.match(r"^(0x[0-9a-fA-F]+):\s+(.+?)(?:\s+\(.+\))?$", l.strip())
+              if m:
+                  sym_map[m.group(2).strip()] = m.group(1)
               if rx.search(l):
-                  matched_syms.append(l)
                   print(l)
 
-          def disass(sym, img="UIKitCore"):
-              print(f"\n--- DISASS [{img}] {sym} ---")
-              out = run(["ipsw", "dyld", "disass", dsc, "--image", img, "--symbol", sym])
-              print(out[:12000])
+          def disass(sym):
+              print(f"\n--- DISASS {sym} ---")
+              out = run(["ipsw", "dyld", "disass", dsc, "--symbol", sym])
+              if not out.strip() or "failed" in out.lower() or "not found" in out.lower():
+                  if sym in sym_map:
+                      out = run(["ipsw", "dyld", "disass", dsc, "--vaddr", sym_map[sym]])
+              print(out[:14000])
               return out
 
           targets = [
@@ -207,19 +217,23 @@ jobs:
           called = set()
           for t in targets:
               out = disass(t)
-              for m in re.finditer(r"\bbl\s+0x[0-9a-f]+\s*;\s*([^\n]+)", out):
-                  callee = m.group(1).strip()
-                  if any(k in callee for k in ("UIKeyboard", "UIKB", "Size", "Screen", "Traits", "Layout", "Keyplane", "Wildcat", "Pad")):
-                      called.add(callee)
+              for m in re.finditer(r"\b(?:bl|b)\s+0x[0-9a-f]+\s*;\s*([^\n]+)", out):
+                  callee = m.group(1).strip().split(" ")[0]
+                  if callee.startswith("_"):
+                      if any(k in callee for k in ("UIKeyboard", "UIKB", "Size", "Screen", "Traits", "Layout", "Keyplane", "Wildcat", "Pad")):
+                          called.add(callee)
+              for m in re.finditer(r"([+-]\[(?:UIKeyboard|UIKB)[^\]]+\])", out):
+                  c = m.group(1)
+                  if any(k in c for k in ("Size", "size", "Traits", "traits", "Layout", "layout", "KBStar", "Name", "Reference", "Screen", "Wildcat", "Pad")):
+                      called.add(c)
 
           print("\n=== 3. Auto-discovered callees from disass ===")
-          for c in sorted(called):
+          for c in sorted(called)[:40]:
               if c not in targets:
                   disass(c)
 
-          print("\n=== 4. Search TextInputUI symbols & UIKitCore KBLayouts_iPad strings ===")
-          print(run(["ipsw", "dyld", "str", dsc, "--image", "UIKitCore", "KBLayouts"]))
-          print(run(["ipsw", "dyld", "str", dsc, "--image", "UIKitCore", "Wildcat"]))
+          print("\n=== 4. Search TextInputUI symbols & KBLayouts strings ===")
+          print(run(["ipsw", "dyld", "str", dsc, "KBLayouts_iPad"])[:4000])
           ti_syms = run(["ipsw", "dyld", "symaddr", dsc, "--image", "TextInputUI", "--all"])
           for l in ti_syms.splitlines():
               if any(k in l for k in ("Layout", "Size", "Screen", "Traits", "KBLayouts", "Wildcat", "iPad")):
