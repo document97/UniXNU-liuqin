@@ -16,11 +16,11 @@ jobs:
       - name: install ipsw binary
         run: |
           set -euo pipefail
-          url="$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c "import sys,json; r=json.load(sys.stdin); print([a['browser_download_url'] for a in r['assets'] if 'macOS_arm64.tar.gz' in a['name'] or 'macOS_universal.tar.gz' in a['name']][0])")"
-          echo "Downloading $url"
-          curl -fsSL "$url" | tar -xz -C /usr/local/bin ipsw
-          ipsw version
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_macOS_arm64.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}/bin" ipsw
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/bin/ipsw" version
 
       - name: fetch Cryptex1,SystemOS (22H374 dyld_shared_cache)
         run: |
