@@ -12,13 +12,17 @@ on:
         description: Maximum allowed dylib size to fit the existing kernel overlay slot
         default: '176528'
         required: false
+      runner:
+        description: macOS runner label (macos-14 or macos-15)
+        default: 'macos-14'
+        required: false
 
 permissions:
   contents: write
 
 jobs:
   build-ui:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
