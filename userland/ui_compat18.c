@@ -1954,6 +1954,7 @@ static int keyboard_ipad_mode; /* 1=UIKBDerivedKeyboard+TUI native-width 900, 2=
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
 static IMP kb_sm_hw_original,kb_sm_min_original;
 static IMP kb_derived_set_size_original,kb_derived_get_size_original;
+static IMP kb_tree_vstyle_original,kb_rf_class_original;
 static IMP kb_update_layout_original,kb_set_delegate_original,kb_set_delegate_force_original;
 static IMP kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
 static IMP kb_def_size_original,kb_size_orient_original,kb_size_ign_original,kb_size_del_original;
@@ -2093,11 +2094,14 @@ static id kb_tui_ser_prefix_hook(id self,SEL selector,float w,BOOL edge)
 static CGSize kb_derived_fix_size(CGSize sz,const char *tag)
 {
     if(sz.width>=500.0 && sz.height>=0.0 && sz.height<=40.0) {
-        CGSize fixed={sz.width,-1.0};
+        double h=-1.0;
+        if(sz.width>=1200.0)h=370.0;
+        else if(sz.width>=840.0)h=310.0;
+        CGSize fixed={sz.width,h};
         if(__atomic_fetch_add(&kb_derived_logged,1,__ATOMIC_RELAXED)<8) {
             char line[160];
-            snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard %s %.0fx%.0f -> %.0fx-1\n",
-                getprogname(),tag,sz.width,sz.height,fixed.width);
+            snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard %s %.0fx%.0f -> %.0fx%.0f\n",
+                getprogname(),tag,sz.width,sz.height,fixed.width,fixed.height);
             kb_console_log(line);
         }
         return fixed;
@@ -2111,6 +2115,17 @@ static void kb_derived_set_size_hook(id self,SEL selector,CGSize sz)
 static CGSize kb_derived_get_size_hook(id self,SEL selector)
 {
     return kb_derived_fix_size(((CGSize(*)(id,SEL))kb_derived_get_size_original)(self,selector),"get");
+}
+static uint32_t kb_tree_vstyle_hook(id self,SEL selector,id traits)
+{
+    uint32_t st=((uint32_t(*)(id,SEL,id))kb_tree_vstyle_original)(self,selector,traits);
+    if((st & 0x3fu)==0x17u)st=(st & ~0x3fu)|0x19u;
+    return st;
+}
+static Class kb_rf_class_hook(id self,SEL selector,uint32_t st,id ctx)
+{
+    if((st & 0x3fu)==0x17u)st=(st & ~0x3fu)|0x19u;
+    return ((Class(*)(id,SEL,uint32_t,id))kb_rf_class_original)(self,selector,st,ctx);
 }
 
 static void keyboard_traits_policy(void)
@@ -2130,10 +2145,24 @@ static void keyboard_traits_policy(void)
             if(!kb_derived_get_size_original && method_abi(m,"{",0,"")) {
                 kb_derived_get_size_original=method_setImplementation(m,(IMP)kb_derived_get_size_hook);dh++;
             }
+            Class tree=objc_lookUpClass("UIKBTree");
+            if(tree) {
+                m=class_getInstanceMethod(tree,sel_registerName("visualStylingForScreenTraits:"));
+                if(!kb_tree_vstyle_original && (method_abi(m,"{",1,"@") || method_abi(m,"IiQq",1,"@"))) {
+                    kb_tree_vstyle_original=method_setImplementation(m,(IMP)kb_tree_vstyle_hook);dh++;
+                }
+            }
+            Class rf=objc_lookUpClass("UIKBRenderFactory");
+            if(rf) {
+                m=class_getClassMethod(rf,sel_registerName("factoryClassForVisualStyle:renderingContext:"));
+                if(!kb_rf_class_original && (method_abi(m,"#@",2,"{@") || method_abi(m,"#@",2,"I@") || method_abi(m,"#@",2,"i@") || method_abi(m,"#@",2,"Q@"))) {
+                    kb_rf_class_original=method_setImplementation(m,(IMP)kb_rf_class_hook);dh++;
+                }
+            }
             if(dh) {
                 keyboard_derived_adapter_installed=true;
                 char line[160];
-                snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard height-fix mode=%d hooked=%u\n",
+                snprintf(line,sizeof(line),"Pong keyboard[%s]: UIKBDerivedKeyboard+style fix mode=%d hooked=%u\n",
                     getprogname(),mode,dh);
                 kb_console_log(line);
             }
