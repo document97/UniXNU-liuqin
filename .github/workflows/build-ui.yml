@@ -39,6 +39,7 @@ jobs:
             userland/touch.c \
             userland/sileo_spawn.c \
             -o out/libpong-ui18.dylib
+          strip -x out/libpong-ui18.dylib
           codesign --force --sign - --pagesize 4096 out/libpong-ui18.dylib
           size="$(stat -f%z out/libpong-ui18.dylib)"
           max="${{ inputs.max_bytes }}"
