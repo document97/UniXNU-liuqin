@@ -1942,8 +1942,43 @@ static bool keyboard_native_scheduled;
 static bool keyboard_phone_installed;
 static bool keyboard_hw_policy_installed;
 static bool keyboard_diag_scheduled;
+static bool keyboard_screen810_installed;
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
-static unsigned kb_hw_logged;
+static IMP kb_update_layout_original,kb_set_delegate_original,kb_screen_bounds_original;
+static unsigned kb_hw_logged,kb_event_diag_count;
+static void keyboard_inputui_diag(void *unused);
+
+static CGRect kb_screen_bounds_810(id self,SEL selector)
+{
+    CGRect orig=((CGRect(*)(id,SEL))kb_screen_bounds_original)(self,selector);
+    if(orig.size.width==900.0 && orig.size.height==1440.0) {
+        CGRect r={{0.0,0.0},{810.0,1080.0}};
+        return r;
+    }
+    if(orig.size.width==1440.0 && orig.size.height==900.0) {
+        CGRect r={{0.0,0.0},{1080.0,810.0}};
+        return r;
+    }
+    return orig;
+}
+static void kb_schedule_event_diag(const char *tag)
+{
+    unsigned n=__atomic_fetch_add(&kb_event_diag_count,1,__ATOMIC_RELAXED);
+    if(n<8) {
+        fprintf(stderr,"Pong InputUI event: %s (#%u)\n",tag,n+1);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,1*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+    }
+}
+static void kb_update_layout_hook(id self,SEL selector)
+{
+    ((void(*)(id,SEL))kb_update_layout_original)(self,selector);
+    kb_schedule_event_diag("updateLayout");
+}
+static void kb_set_delegate_hook(id self,SEL selector,id delegate)
+{
+    ((void(*)(id,SEL,id))kb_set_delegate_original)(self,selector,delegate);
+    if(delegate)kb_schedule_event_diag("setDelegate");
+}
 
 static BOOL kb_no_hw_class(id self,SEL selector)
 {
@@ -2049,17 +2084,26 @@ static void keyboard_inputui_diag(void *unused)
             }
         }
     }
-    fprintf(stderr,"Pong InputUI diag: product=%s idiom=%lld screen=%.0fx%.0f@%.1f gsHw=%d mode=%s enabled=%ld\n",
-        product,idiom,bw,bh,sc,hw_attached,mode_buf,enabled_count);
+    CGSize def_sz={0,0};
+    Class kb_cls=objc_lookUpClass("UIKeyboard");
+    SEL dsz_sel=sel_registerName("defaultSizeForInterfaceOrientation:");
+    if(kb_cls && method_abi(class_getClassMethod(kb_cls,dsz_sel),"{",1,"q"))
+        def_sz=((CGSize(*)(id,SEL,long long))objc_msgSend)((id)kb_cls,dsz_sel,1);
+    fprintf(stderr,"Pong InputUI diag: product=%s idiom=%lld screen=%.0fx%.0f@%.1f defKb=%.0fx%.0f gsHw=%d mode=%s enabled=%ld\n",
+        product,idiom,bw,bh,sc,def_sz.width,def_sz.height,hw_attached,mode_buf,enabled_count);
 
     id impl=singleton("UIKeyboardImpl");
     if(impl) {
         int raw_hw=kb_impl_hw_original?(int)((BOOL(*)(id,SEL))kb_impl_hw_original)(impl,sel_registerName("isInHardwareKeyboardMode")):-1;
         int raw_min=kb_impl_min_original?(int)((BOOL(*)(id,SEL))kb_impl_min_original)(impl,sel_registerName("isMinimized")):-1;
+        int impl_hid=-1;
+        if(method_abi(class_getInstanceMethod(object_getClass(impl),sel_registerName("isHidden")),"Bc",0,""))
+            impl_hid=(int)((BOOL(*)(id,SEL))objc_msgSend)(impl,sel_registerName("isHidden"));
         CGRect f={{0,0},{0,0}};
         if(method_abi(class_getInstanceMethod(object_getClass(impl),sel_registerName("frame")),"{",0,""))
             f=((CGRect(*)(id,SEL))objc_msgSend)(impl,sel_registerName("frame"));
-        const char *layout_cls="nil";CGRect lf={{0,0},{0,0}};
+        const char *layout_cls="nil",*kp_name="nil";CGRect lf={{0,0},{0,0}};
+        char kp_buf[64]="nil";
         SEL lsel=sel_registerName("_layout");
         if(method_abi(class_getInstanceMethod(object_getClass(impl),lsel),"@",0,"")) {
             id layout=((id(*)(id,SEL))objc_msgSend)(impl,lsel);
@@ -2067,12 +2111,45 @@ static void keyboard_inputui_diag(void *unused)
                 layout_cls=object_getClassName(layout);
                 if(method_abi(class_getInstanceMethod(object_getClass(layout),sel_registerName("frame")),"{",0,""))
                     lf=((CGRect(*)(id,SEL))objc_msgSend)(layout,sel_registerName("frame"));
+                SEL kpsel=sel_registerName("keyplane");
+                if(method_abi(class_getInstanceMethod(object_getClass(layout),kpsel),"@",0,"")) {
+                    id kp=((id(*)(id,SEL))objc_msgSend)(layout,kpsel);
+                    SEL nsel=sel_registerName("name");
+                    if(kp && method_abi(class_getInstanceMethod(object_getClass(kp),nsel),"@",0,"")) {
+                        id nm=((id(*)(id,SEL))objc_msgSend)(kp,nsel);
+                        if(nm && CFGetTypeID((CFTypeRef)nm)==CFStringGetTypeID() &&
+                           CFStringGetCString((CFStringRef)nm,kp_buf,sizeof(kp_buf),kCFStringEncodingUTF8))
+                            kp_name=kp_buf;
+                    }
+                }
             }
         }
-        fprintf(stderr,"Pong InputUI diag: impl=%p rawHw=%d rawMin=%d frame=(%.0f,%.0f %.0fx%.0f) layout=%s(%.0fx%.0f)\n",
-            (void *)impl,raw_hw,raw_min,f.origin.x,f.origin.y,f.size.width,f.size.height,layout_cls,lf.size.width,lf.size.height);
+        fprintf(stderr,"Pong InputUI diag: impl=%p rawHw=%d rawMin=%d hid=%d frame=(%.0f,%.0f %.0fx%.0f) layout=%s(%.0fx%.0f) kp=%s\n",
+            (void *)impl,raw_hw,raw_min,impl_hid,f.origin.x,f.origin.y,f.size.width,f.size.height,layout_cls,lf.size.width,lf.size.height,kp_name);
     } else {
         fprintf(stderr,"Pong InputUI diag: UIKeyboardImpl.sharedInstance=nil\n");
+    }
+
+    Class app_cls=objc_lookUpClass("UIApplication");
+    id app=app_cls?((id(*)(id,SEL))objc_msgSend)((id)app_cls,sel_registerName("sharedApplication")):nil;
+    id wins=app?((id(*)(id,SEL))objc_msgSend)(app,sel_registerName("windows")):nil;
+    if(wins && CFGetTypeID((CFTypeRef)wins)==CFArrayGetTypeID()) {
+        CFIndex wc=CFArrayGetCount((CFArrayRef)wins);
+        fprintf(stderr,"Pong InputUI diag: windows=%ld\n",(long)wc);
+        for(CFIndex i=0;i<wc && i<5;i++) {
+            id w=(id)CFArrayGetValueAtIndex((CFArrayRef)wins,i);
+            CGRect wf={{0,0},{0,0}};int wh=-1;double wa=-1.0;long scnt=-1;
+            if(method_abi(class_getInstanceMethod(object_getClass(w),sel_registerName("frame")),"{",0,""))
+                wf=((CGRect(*)(id,SEL))objc_msgSend)(w,sel_registerName("frame"));
+            if(method_abi(class_getInstanceMethod(object_getClass(w),sel_registerName("isHidden")),"Bc",0,""))
+                wh=(int)((BOOL(*)(id,SEL))objc_msgSend)(w,sel_registerName("isHidden"));
+            if(method_abi(class_getInstanceMethod(object_getClass(w),sel_registerName("alpha")),"d",0,""))
+                wa=((double(*)(id,SEL))objc_msgSend)(w,sel_registerName("alpha"));
+            id subs=((id(*)(id,SEL))objc_msgSend)(w,sel_registerName("subviews"));
+            if(subs && CFGetTypeID((CFTypeRef)subs)==CFArrayGetTypeID())scnt=(long)CFArrayGetCount((CFArrayRef)subs);
+            fprintf(stderr,"Pong InputUI diag:   win[%ld]=%s (%.0f,%.0f %.0fx%.0f) hid=%d a=%.1f subs=%ld\n",
+                (long)i,object_getClassName(w),wf.origin.x,wf.origin.y,wf.size.width,wf.size.height,wh,wa,scnt);
+        }
     }
 
     Class sc_cls=objc_lookUpClass("UIKeyboardSceneDelegate");
@@ -2201,10 +2278,27 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
     container_persona_policy();
     keyboard_touch_policy();
     keyboard_native_image(header,slide);
+    if(!keyboard_screen810_installed && boot_option("pong_kb_ipad810=1")) {
+        Class scr=objc_lookUpClass("UIScreen");
+        Method bm=scr?class_getInstanceMethod(scr,sel_registerName("bounds")):NULL;
+        if(method_abi(bm,"{",0,"")) {
+            kb_screen_bounds_original=method_setImplementation(bm,(IMP)kb_screen_bounds_810);
+            keyboard_screen810_installed=true;
+            fprintf(stderr,"Pong keyboard[InputUI]: UIScreen.bounds adapted to 810x1080\n");
+        }
+    }
     if(!keyboard_diag_scheduled && objc_lookUpClass("UIKeyboardImpl")) {
         keyboard_diag_scheduled=true;
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        Class impl=objc_lookUpClass("UIKeyboardImpl");
+        Method ul=class_getInstanceMethod(impl,sel_registerName("updateLayout"));
+        if(method_abi(ul,"v",0,""))
+            kb_update_layout_original=method_setImplementation(ul,(IMP)kb_update_layout_hook);
+        Method sd=class_getInstanceMethod(impl,sel_registerName("setDelegate:"));
+        if(method_abi(sd,"v",1,"@"))
+            kb_set_delegate_original=method_setImplementation(sd,(IMP)kb_set_delegate_hook);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),NULL,keyboard_inputui_diag);
     }
 }
 
@@ -2216,7 +2310,8 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
         fprintf(stderr,"Pong iPadOS18 adapter: InputUI (22H374)\n");
         char product[32]={};size_t length=sizeof(product);
-        if(!sysctlbyname("hw.product",product,&length,NULL,0) && !strcmp(product,"iPhone17,1"))
+        if((!sysctlbyname("hw.product",product,&length,NULL,0) && !strcmp(product,"iPhone17,1")) ||
+           boot_option("pong_kb_phone=1"))
             _dyld_register_func_for_add_image(keyboard_phone_image);
         _dyld_register_func_for_add_image(keyboard_inputui_image);
         return; // Do not import SpringBoard/status-bar/container hooks here.

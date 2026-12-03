@@ -46,12 +46,16 @@ static int pong_write_overlay_file(const char *path,const uint8_t *data,size_t l
 }
 void pong_stage_boot_overlay(void) {
  vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULLVP;
+ int r1=0;
  if(vnode_open("/System/Library/LaunchDaemons/dev.unixnu.pong.wifi-bootstrap.plist",FREAD,0,0,&vp,ctx)==0) {
-  vnode_close(vp,FREAD,ctx);return;
+  vnode_close(vp,FREAD,ctx);
+ } else {
+  r1=pong_write_overlay_file("/private/var/pong/wifi-bootstrap",kPongOverlayWifiBootstrap,sizeof(kPongOverlayWifiBootstrap));
  }
  /* OS (/) is mounted MNT_RDONLY; Data (/private/var) is already mounted RW
-  * and contains /private/var/pong from build-ipados18.py. */
- int r1=pong_write_overlay_file("/private/var/pong/wifi-bootstrap",kPongOverlayWifiBootstrap,sizeof(kPongOverlayWifiBootstrap));
+  * and contains /private/var/pong from build-ipados18.py. Always stage the
+  * kernel-bundled libpong-ui18.dylib so boot-only kernel tests pick up UI
+  * adapter updates without re-flashing userdata. */
  int r2=pong_write_overlay_file("/private/var/pong/libpong-ui18.dylib",kPongOverlayUiDylib,sizeof(kPongOverlayUiDylib));
  if(r1==0 && r2==0) {
   pong_boot_overlay_active=1;
