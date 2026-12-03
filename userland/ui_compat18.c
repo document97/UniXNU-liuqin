@@ -1948,17 +1948,18 @@ static bool keyboard_diag_scheduled;
 static bool keyboard_screen_adapter_installed;
 static bool keyboard_traits_adapter_installed;
 static bool keyboard_size_adapter_installed;
-static bool keyboard_fbs_adapter_installed;
-static int keyboard_ipad_mode; /* 1=810x1080 ref, 2=834x1194 full, 3=810x1080 full */
+static bool keyboard_tui_adapter_installed;
+static int keyboard_ipad_mode; /* 1=TUI+size native-width 900, 2=834x1194, 3=TUI+UIKBScreenTraits+UIScreen ref 810x1080 */
 static IMP kb_class_hw_original,kb_impl_hw_original,kb_impl_min_original,kb_scene_min_original;
 static IMP kb_update_layout_original,kb_set_delegate_original,kb_set_delegate_force_original;
-static IMP kb_screen_bounds_original,kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
+static IMP kb_screen_ref_original,kb_screen_unj_original,kb_screen_main_original,kb_screen_nat_original;
 static IMP kb_traits_bounds_original,kb_traits_ref_size_original,kb_traits_set_bounds_original;
 static IMP kb_traits_kw_original,kb_traits_set_kw_original,kb_traits_avw_original,kb_traits_set_avw_original;
 static IMP kb_traits_avb_original,kb_traits_set_avb_original;
 static IMP kb_def_size_original,kb_size_orient_original,kb_size_ign_original,kb_size_del_original;
-static IMP kb_fbs_bounds_original,kb_fbs_px_original,kb_cad_bounds_original,kb_cad_frame_original;
-static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged,kb_ref_size_logged;
+static IMP kb_tui_layout_class_original,kb_tui_fac_suffix_original,kb_tui_fac_prefix_original;
+static IMP kb_tui_ser_suffix_original,kb_tui_ser_prefix_original;
+static unsigned kb_hw_logged,kb_event_diag_count,kb_size_logged,kb_ref_size_logged,kb_tui_logged;
 static void keyboard_inputui_diag(void *unused);
 static void kb_dump_traits_methods(void);
 static void keyboard_inputui_diag_views(id wins);
@@ -2031,8 +2032,6 @@ static CGSize kb_size_ign_hook(id self,SEL selector,long long orient,BOOL ign)
 static CGSize kb_size_del_hook(id self,SEL selector,long long orient,id del)
 { return kb_fix_collapsed_size(((CGSize(*)(id,SEL,long long,id))kb_size_del_original)(self,selector,orient,del),orient,"sizeForDel"); }
 
-static CGRect kb_screen_bounds_hook(id self,SEL selector)
-{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_screen_bounds_original)(self,selector)); }
 static CGRect kb_screen_ref_hook(id self,SEL selector)
 { return kb_map_rect_any(((CGRect(*)(id,SEL))kb_screen_ref_original)(self,selector)); }
 static CGRect kb_screen_unj_hook(id self,SEL selector)
@@ -2069,21 +2068,112 @@ static CGRect kb_traits_avb_hook(id self,SEL selector)
 { return kb_map_rect_any(((CGRect(*)(id,SEL))kb_traits_avb_original)(self,selector)); }
 static void kb_traits_set_avb_hook(id self,SEL selector,CGRect r)
 { ((void(*)(id,SEL,CGRect))kb_traits_set_avb_original)(self,selector,kb_map_rect_any(r)); }
-static CGRect kb_fbs_bounds_hook(id self,SEL selector)
-{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_fbs_bounds_original)(self,selector)); }
-static CGSize kb_fbs_px_hook(id self,SEL selector)
-{ return kb_map_size_any(((CGSize(*)(id,SEL))kb_fbs_px_original)(self,selector)); }
-static CGRect kb_cad_bounds_hook(id self,SEL selector)
-{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_cad_bounds_original)(self,selector)); }
-static CGRect kb_cad_frame_hook(id self,SEL selector)
-{ return kb_map_rect_any(((CGRect(*)(id,SEL))kb_cad_frame_original)(self,selector)); }
+static long long kb_tui_layout_class_hook(id self,SEL selector,CGSize dim)
+{
+    CGSize mapped=kb_map_size_any(dim);
+    double mn=mapped.width<mapped.height?mapped.width:mapped.height;
+    if(mn>=815.0 && mn<=960.0){mapped.width=810.0;mapped.height=1080.0;}
+    long long r=((long long(*)(id,SEL,CGSize))kb_tui_layout_class_original)(self,selector,mapped);
+    if(__atomic_fetch_add(&kb_tui_logged,1,__ATOMIC_RELAXED)<10) {
+        char line[160];
+        snprintf(line,sizeof(line),"Pong keyboard[%s]: TUIKeyplane layoutClass(%.0fx%.0f -> %.0fx%.0f) = %lld\n",
+            getprogname(),dim.width,dim.height,mapped.width,mapped.height,r);
+        kb_console_log(line);
+    }
+    return r;
+}
+static id kb_tui_fac_suffix_hook(id self,SEL selector,CGSize dim)
+{
+    CGSize mapped=kb_map_size_any(dim);
+    double mn=mapped.width<mapped.height?mapped.width:mapped.height;
+    if(mn>=815.0 && mn<=960.0){mapped.width=810.0;mapped.height=1080.0;}
+    id r=((id(*)(id,SEL,CGSize))kb_tui_fac_suffix_original)(self,selector,mapped);
+    if(__atomic_fetch_add(&kb_tui_logged,1,__ATOMIC_RELAXED)<10) {
+        char sbuf[48]="(nil)";
+        if(r && CFGetTypeID((CFTypeRef)r)==CFStringGetTypeID())
+            CFStringGetCString((CFStringRef)r,sbuf,sizeof(sbuf),kCFStringEncodingUTF8);
+        char line[160];
+        snprintf(line,sizeof(line),"Pong keyboard[%s]: TUIFactory suffix(%.0fx%.0f -> %.0fx%.0f) = %s\n",
+            getprogname(),dim.width,dim.height,mapped.width,mapped.height,sbuf);
+        kb_console_log(line);
+    }
+    return r;
+}
+static id kb_tui_fac_prefix_hook(id self,SEL selector,double w,BOOL edge)
+{
+    double mw=w;
+    if(mw>=815.0 && mw<=960.0)mw=810.0;
+    else if(mw>=1200.0 && mw<=1500.0)mw=1080.0;
+    id r=((id(*)(id,SEL,double,BOOL))kb_tui_fac_prefix_original)(self,selector,mw,edge);
+    if(__atomic_fetch_add(&kb_tui_logged,1,__ATOMIC_RELAXED)<10) {
+        char sbuf[48]="(nil)";
+        if(r && CFGetTypeID((CFTypeRef)r)==CFStringGetTypeID())
+            CFStringGetCString((CFStringRef)r,sbuf,sizeof(sbuf),kCFStringEncodingUTF8);
+        char line[160];
+        snprintf(line,sizeof(line),"Pong keyboard[%s]: TUIFactory prefix(%.0f->%.0f, edge=%d) = %s\n",
+            getprogname(),w,mw,(int)edge,sbuf);
+        kb_console_log(line);
+    }
+    return r;
+}
+static id kb_tui_ser_suffix_hook(id self,SEL selector,float w)
+{
+    float mw=(w>=815.0f && w<=960.0f)?810.0f:w;
+    return ((id(*)(id,SEL,float))kb_tui_ser_suffix_original)(self,selector,mw);
+}
+static id kb_tui_ser_prefix_hook(id self,SEL selector,float w,BOOL edge)
+{
+    float mw=w;
+    if(mw>=815.0f && mw<=960.0f)mw=810.0f;
+    else if(mw>=1200.0f && mw<=1500.0f)mw=1080.0f;
+    return ((id(*)(id,SEL,float,BOOL))kb_tui_ser_prefix_original)(self,selector,mw,edge);
+}
 
 static void keyboard_traits_policy(void)
 {
     int mode=kb_detect_ipad_mode();
     if(!mode)return;
     keyboard_ipad_mode=mode;
-    if(!keyboard_traits_adapter_installed) {
+    if(!keyboard_tui_adapter_installed) {
+        unsigned th=0,tmask=0;
+        Class kp=objc_lookUpClass("TUIKeyplane");
+        if(kp) {
+            Method m=class_getClassMethod(kp,sel_registerName("layoutClassFromScreenDimensions:"));
+            if(!kb_tui_layout_class_original && method_abi(m,"q",1,"{")) {
+                kb_tui_layout_class_original=method_setImplementation(m,(IMP)kb_tui_layout_class_hook);th++;tmask|=1;
+            }
+        }
+        Class fac=objc_lookUpClass("TUIKeyboardLayoutFactory");
+        if(fac) {
+            Method m=class_getInstanceMethod(fac,sel_registerName("keyboardSuffixForScreenDimensions:"));
+            if(!kb_tui_fac_suffix_original && method_abi(m,"@",1,"{")) {
+                kb_tui_fac_suffix_original=method_setImplementation(m,(IMP)kb_tui_fac_suffix_hook);th++;tmask|=2;
+            }
+            m=class_getInstanceMethod(fac,sel_registerName("keyboardPrefixForWidth:andEdge:"));
+            if(!kb_tui_fac_prefix_original && (method_abi(m,"@",2,"dB") || method_abi(m,"@",2,"dc"))) {
+                kb_tui_fac_prefix_original=method_setImplementation(m,(IMP)kb_tui_fac_prefix_hook);th++;tmask|=4;
+            }
+        }
+        Class ser=objc_lookUpClass("TUIKBGraphSerialization");
+        if(ser) {
+            Method m=class_getInstanceMethod(ser,sel_registerName("keyboardSuffixForPortraitWidth:"));
+            if(!kb_tui_ser_suffix_original && method_abi(m,"@",1,"f")) {
+                kb_tui_ser_suffix_original=method_setImplementation(m,(IMP)kb_tui_ser_suffix_hook);th++;tmask|=8;
+            }
+            m=class_getInstanceMethod(ser,sel_registerName("keyboardPrefixForWidth:andEdge:"));
+            if(!kb_tui_ser_prefix_original && (method_abi(m,"@",2,"fB") || method_abi(m,"@",2,"fc"))) {
+                kb_tui_ser_prefix_original=method_setImplementation(m,(IMP)kb_tui_ser_prefix_hook);th++;tmask|=16;
+            }
+        }
+        if(kb_tui_layout_class_original && kb_tui_fac_suffix_original && kb_tui_ser_suffix_original) {
+            keyboard_tui_adapter_installed=true;
+            char line[160];
+            snprintf(line,sizeof(line),"Pong keyboard[%s]: TextInputUI 815-threshold adapter mode=%d hooked=%u mask=0x%x\n",
+                getprogname(),mode,th,tmask);
+            kb_console_log(line);
+        }
+    }
+    if(mode>=2 && !keyboard_traits_adapter_installed) {
         Class cls=objc_lookUpClass("UIKBScreenTraits");
         if(cls) {
             unsigned hooked=0,mask=0;
@@ -2490,7 +2580,7 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
     keyboard_traits_policy();
     keyboard_native_image(header,slide);
     int mode=kb_detect_ipad_mode();
-    if(!keyboard_screen_adapter_installed && mode) {
+    if(!keyboard_screen_adapter_installed && mode>=2) {
         Class scr=objc_lookUpClass("UIScreen");
         if(scr) {
             keyboard_ipad_mode=mode;
@@ -2503,35 +2593,10 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
             if(method_abi(m,"{",0,"")){kb_screen_main_original=method_setImplementation(m,(IMP)kb_screen_main_hook);hooked++;}
             m=class_getInstanceMethod(scr,sel_registerName("nativeBounds"));
             if(method_abi(m,"{",0,"")){kb_screen_nat_original=method_setImplementation(m,(IMP)kb_screen_nat_hook);hooked++;}
-            if(mode>=2) {
-                m=class_getInstanceMethod(scr,sel_registerName("bounds"));
-                if(method_abi(m,"{",0,"")){kb_screen_bounds_original=method_setImplementation(m,(IMP)kb_screen_bounds_hook);hooked++;}
-            }
             if(hooked) {
                 keyboard_screen_adapter_installed=true;
                 fprintf(stderr,"Pong keyboard[InputUI]: UIScreen ref adapter mode=%d hooked=%u\n",mode,hooked);
             }
-        }
-    }
-    if(!keyboard_fbs_adapter_installed && mode>=2) {
-        unsigned fh=0;
-        Class fbs=objc_lookUpClass("FBSDisplayConfiguration");
-        if(fbs) {
-            Method m=class_getInstanceMethod(fbs,sel_registerName("bounds"));
-            if(!kb_fbs_bounds_original && method_abi(m,"{",0,"")){kb_fbs_bounds_original=method_setImplementation(m,(IMP)kb_fbs_bounds_hook);fh++;}
-            m=class_getInstanceMethod(fbs,sel_registerName("pixelSize"));
-            if(!kb_fbs_px_original && method_abi(m,"{",0,"")){kb_fbs_px_original=method_setImplementation(m,(IMP)kb_fbs_px_hook);fh++;}
-        }
-        Class cad=objc_lookUpClass("CADisplay");
-        if(cad) {
-            Method m=class_getInstanceMethod(cad,sel_registerName("bounds"));
-            if(!kb_cad_bounds_original && method_abi(m,"{",0,"")){kb_cad_bounds_original=method_setImplementation(m,(IMP)kb_cad_bounds_hook);fh++;}
-            m=class_getInstanceMethod(cad,sel_registerName("frame"));
-            if(!kb_cad_frame_original && method_abi(m,"{",0,"")){kb_cad_frame_original=method_setImplementation(m,(IMP)kb_cad_frame_hook);fh++;}
-        }
-        if(kb_fbs_bounds_original && kb_cad_bounds_original) {
-            keyboard_fbs_adapter_installed=true;
-            fprintf(stderr,"Pong keyboard[InputUI]: FBS/CADisplay adapter mode=%d hooked=%u\n",mode,fh);
         }
     }
     if(!keyboard_diag_scheduled && objc_lookUpClass("UIKeyboardImpl")) {
