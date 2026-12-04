@@ -1,89 +1,85 @@
 # UniXNU-liuqin
 
-**简体中文** · 小米平板 6 Pro（代号 `liuqin`，高通 SM8475 / 骁龙 8+ Gen1）的 UniXNU 设备仓库。
+**简体中文** · 小米平板 6 Pro（代号 `liuqin`，高通 SM8475 / 骁龙 8+ Gen1，8 GB / 128 GB）的 UniXNU / 原生 iPadOS 18.7.10（`22H374` / Darwin 24）设备仓库。
 
-本仓库从 [UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong)（Nothing Phone (2)，同为 SM8475）派生：
-SoC 层的实现（CPU、GIC、UFS、PMIC 按键、Adreno 730、QCA6490、Darwin24 内核补丁和打包流程）沿用 pong，
-只替换 liuqin 自己的板级数据。名字里带 `pong_` 的组件、脚本和内核参数指的是这套共享的 SM8475 实现，
-不是 Nothing 的机型专有代码。pong 原来的说明保留在 [README.pong.md](README.pong.md)。
+本仓库从 [UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong)（Nothing Phone (2)，同为 SM8475）派生：SoC 层基础架构（CPU、GICv3、UFS、SMMU、PMIC 按键、Adreno 730、QCA6490、Darwin 24 内核补丁与打包链路）沿用共享的 `PongPlatform24` 实现，板级硬件配置、触控/背光/键盘适配与内存表均为 `liuqin` 专有实现。名称中的 `pong_*` 标识代表共享 SM8475 实现而非机型专有代码；原 pong 说明保留在 [README.pong.md](README.pong.md)。
 
-配套固件仓库：`uefi-liuqin`（uefi-pong 的 `liuqin` 分支，新增 `Platforms/Xiaomi/liuqinPkg`）。
+配套固件仓库：[uefi-liuqin](https://github.com/document97/uefi-liuqin)（`liuqin` 分支，含 `Platforms/Xiaomi/liuqinPkg`）。
 
-> **状态：没有在真机上验证过任何一项。** 这里的内容是源码级移植和主机侧测试，
-> 每一项的依据和待验证点都写在 [porting.toml](porting.toml) 里。
+> **当前真机状态**：已在小米平板 6 Pro 实机上通过纯内存 `fastboot boot` 启动至 **原生 2.8K（`1800×2880` / `900×1440 @ 2x`）iPadOS 18.7.10 桌面**，Adreno 730 GPU 硬件加速、NT36532 触控、KTZ8866 背光、2.8K 原生软键盘、ADSP 电池、USB-CDC 调试串口与 QCA6490 Wi-Fi 联网均已跑通。
 
-## 和 pong 不同的地方
+## 真机功能状态
 
-| 项 | liuqin | 文件 |
+| 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| 内存 | 8 GB 版，ABL 实测 5 段 DRAM；保留区取主线 DTS、原厂 uefiplat.cfg 和 pong 同 BSP 抓取的并集 | `configs/liuqin-memory-sm8475.json`，`scripts/gen-liuqin-memory.py` |
-| 设备树 | `dts/liuqin.dts`（内存、保留区、触控、按键；UFS/PCIe0 与 pong 相同） | `dts/liuqin.dts` |
-| 屏幕 | 1800×2880，双 DSI LCD，ABL 持续点亮；第一版走 GOP 帧缓冲、2 倍缩放 | `configs/liuqin-board.json` |
-| 背光 | KTZ8866（i2c1 0x11），暂无驱动，沿用 ABL 的亮度 | 同上 |
-| 触控 | Novatek NT36532，和 pong 同一条 SPI（spi@990000、IRQ gpio21），暂无驱动 | 同上 |
-| 身份 | 直接用 IPSW 本身的 iPad7,11 / J171AP，iPad 界面 | 同上 |
-| 内核配置 | 第一版只开启动必需的部分：ramoops 日志、电源/音频、GPU、Wi-Fi 先关 | `configs/liuqin_ipados18_defconfig` |
-| UEFI | liuqinPkg：FD 0xA7100000/3 MiB、SimpleFb GOP、厂商模块可选 pong 或 liuqin 原厂 | uefi-liuqin |
-| 启动 DTB | 原厂 vendor_boot 里的 “Cape SoC” 基础 DTB（ABL 按 msm-id/board-id 选择） | `tools/fetch-liuqin-stock.py` |
+| UEFI & DarwinBoot | ✅ 已实机验证 | `uefi-liuqin`（`liuqinPkg`，SimpleFb GOP `1800×2880`，FD `0xA7100000`），Android boot v4 + `PONGFAT1` |
+| XNU Darwin 24 & 8 核 SMP | ✅ 已实机验证 | 8 核正常启动（GICv3、CNTV、SMP `cntvoff` 同步） |
+| UFS & APFS 根卷 | ✅ 已实机验证 | `userdata`（105.795 GiB）挂载 `OS` / `SystemOS` / `Data` 卷 |
+| 显示与 GPU（Adreno 730） | ✅ 已实机验证 | `NativeAdreno` + `MiniIOMobileFramebuffer` 原生 `1800×2880 @ 2x` 硬件渲染（使用 liuqin 原厂签名 ZAP） |
+| 触控（NT36532 SPI） | ✅ 已实机验证 | `drivers/LiuqinTouch/liuqin_nvt.c`（QUP0 SE4 `spi@990000`，IRQ `gpio21`，CSOT 固件内嵌） |
+| 背光（KTZ8866 I2C） | ✅ 已实机验证 | `drivers/PongPower/LiuqinBacklight.cpp`（QUP0 SE1 `i2c@984000` `0x11`，支持亮度滑块调节） |
+| 2.8K 原生软键盘 | ✅ 已实机验证 | `userland/ui_compat18.c`（修复 `TextInputUI` 815pt 阈值、iPad `0x17→0x19` 键盘样式与 `900×310` 等比高度） |
+| 电池与实体按键 | ✅ 已实机验证 | ADSP PAS1（`0x9fd00000`）+ PMIC GLINK 电量/充电状态；电源键与音量键正常 |
+| USB-CDC 串口与 Panic 诊断 | ✅ 已实机验证 | DWC3 USB-CDC 实时内核串口 + `0xA7000000` 2 MiB ramoops + panic 同步刷出（`pong_usb_panic_flush`） |
+| Wi-Fi（QCA6490 / `ath11k`） | 🟡 实机联网中（优化中） | 已可扫描、WPA2-PSK 关联、DHCPv4 与联网（已移除 liuqin 不存在的 `ldoe7`、连续 16 万+ 包 0 panic）；正在优化轮询吞吐、DesignWare MSI（SPI 141）与长时断线重连 |
+| 音频（4× CS35L41） | ⬜ 未适配 | 当前 `pong_audio=0`，需替换 pong 的 TFA9873 编解码层 |
+| 蓝牙（QCA6490 BT） | ⬜ 未适配 | 原厂固件已提取，驱动尚未接入 |
 
-主线 DTS（GPL-2.0）不随仓库提交；重新生成内存表时用
-`python3 scripts/gen-liuqin-memory.py --fetch`，它会把固定版本 fe81794b 的三个文件下载到被忽略的 `reference/mainline/`。
+### 已知问题
+- **Wi-Fi 性能与稳定性**：吞吐上限（已移除 worker 忙循环 1 ms 休眠）与 PCIe0 MSI 中断/重连稳定性仍在持续实机验证优化中；仅支持 Open 与 WPA2-Personal（不含 802.1X 企业网与纯 WPA3-SAE）。
+- **Spotlight GPU 异常**：部分 Spotlight 渲染调用仍可能触发 `0xe00002c2`，不影响日常桌面与 Safari 使用。
+- **12 GB 内存版**：当前内存表针对 8 GB 版；12 GB 版需自行用 `scripts/gen-liuqin-memory.py --dram ...` 重新生成。
 
-`scripts/make-pong-adt-ipados18.py` 新增 `--board`（或环境变量 `UNIXNU_SM8475_BOARD`），
-从 `configs/<board>-board.json` 读取板级数据；不传时仍是 pong，输出不变。
+## 与 UniXNU-pong 的主要差异
 
-## 分阶段计划
+| 项目 | liuqin 实现 | 对应文件 |
+| --- | --- | --- |
+| 内存与保留区 | 8 GB 版 5 段 DRAM；保留区取主线 DTS、原厂 `uefiplat.cfg` 与 SM8475 实测并集 | `configs/liuqin-memory-sm8475.json`、`scripts/gen-liuqin-memory.py` |
+| 设备树与板级配置 | `dts/liuqin.dts`（含 liuqin 专有 PCIe0 PHY 序列、触控、按键、内存）；`--board liuqin` | `dts/liuqin.dts`、`configs/liuqin-board.json` |
+| 屏幕与 2.8K UI 适配 | CSOT `1800×2880` 双 DSI LCD（2x 缩放）；iPadOS 18 `libpong-ui18.dylib` 2.8K 键盘适配 | `userland/ui_compat18.c`、`.github/workflows/build-ui.yml` |
+| 背光 | KTZ8866（`i2c@984000` `0x11`），替换 pong 的 OLED DSI 背光 | `drivers/PongPower/LiuqinBacklight.cpp` |
+| 触控 | Novatek NT36532 SPI（同总线 `spi@990000` / `gpio21`，无独立复位脚，运行时下载固件） | `drivers/LiuqinTouch/liuqin_nvt.c` |
+| ADSP & 电池 | PAS1 位于 liuqin 专有 `adsp_region`（`0x9fd00000`）；从分片 `adsp.mdt/.bNN` 合并 `adsp.mbn` | `drivers/PongPower/PongAdsp.cpp`、`scripts/merge-qcom-mdt.py` |
+| Wi-Fi | QCA6490 使用小米校准文件 `bd_m81gf.elf`，移除 `ldoe7`（`pmr735a_l7`）与 `smpe3` 升压 | `configs/pong-wifi-sm8475.json`、`drivers/PongWifi/` |
+| Ramoops 与 USB 调试 | 2 MiB ramoops 重定位至原厂 `0xA7000000`；DWC3 CDC 控制台支持 panic 时同步刷出堆栈 | `drivers/PongUsb/PongUsbDevice.h`、`patches/xnu-ipados18/` |
+| 启动镜像封装 | 原厂 `vendor_boot` Cape SoC DTB + `uefi-liuqin` FD + `PONGFAT1` CRC32 校验 | `scripts/build-bootimg.py`、`scripts/check-pongfat-crc.py` |
 
-### 阶段 1：UEFI 和启动菜单（只用 `fastboot boot`，不写任何分区）
+## 构建与启动说明
 
-0. 在 `uefi-liuqin` 的 Settings → Secrets and variables → Actions 里添加 secret
-   `LIUQIN_ARTIFACT_PASSWORD`（至少 12 位）。仓库是公开的，产物只以这个密码加密的 7z 上传，没有它工作流会直接停下。
-1. 原厂输入（Cape DTB 和 `uefi.elf`）取自平板当前版本 **V14.0.9.0.TMYCNXM** 的线刷包，
-   以同一密码加密成 7z，放在 `uefi-liuqin` 的 Release `stock-V14.0.9.0.TMYCNXM`，工作流默认使用它。
-   换版本时，也可以填 `ota_url`，改用小米完整 OTA 包（里面有 `payload.bin`）。
-2. 在 `uefi-liuqin` 上运行 Actions → **liuqin UEFI**。
-   `binaries` 先选 `pong`（公开的 SM8475 模块）；不行再选 `liuqin`（从原厂 `uefi.elf` 导入原厂模块，本地测试 96 个里匹配到 93 个，缺的 3 个是 pong 专有或不需要的）。
-3. 下载产物，用 `7z x liuqin-uefi.7z` 输入密码解出 `Mu-liuqin.img`，平板进 fastboot 后：
+所有构建均通过 **GitHub Actions** 完成，仓库不包含任何 Apple、小米或高通私有二进制文件。
 
-   ```sh
-   fastboot boot Mu-liuqin.img
-   ```
+### 1. 准备仓库 Secrets 与原厂固件输入
+在仓库 `Settings → Secrets and variables → Actions` 配置：
+- `LIUQIN_ARTIFACT_PASSWORD`（≥12 位）：所有含原厂/Apple 字节的 CI 产物均以 AES-256 7z（`-mhe=on`）加密上传。
+- `UNIXNU_UNIQUE_CHIP_ID`（8 位十六进制）：生成本地软件身份用。
 
-4. **通过标准**：屏幕从小米 logo 切到 UniXNU 菜单（没有 payload 时菜单里没有可启动项）。
-   出问题直接长按电源键重启，回到原系统。
+原厂输入（Cape DTB、`uefi.elf`、触控/WLAN/ADSP/ZAP 固件）取自平板对应版本线刷包/完整 OTA（当前基线 `V14.0.9.0.TMYCNXM`），加密后放在 `uefi-liuqin` 的对应 Release 中；本地提取可用 `tools/fetch-liuqin-stock.py`。
 
-本地也可以只提取原厂输入：
-
+### 2. 阶段 1：仅验证 UEFI 启动菜单
+在 `uefi-liuqin` 运行 Actions → **liuqin UEFI**，下载并解密 `Mu-liuqin.img`：
 ```sh
-python3 tools/fetch-liuqin-stock.py --package <OTA zip 路径或 https 链接> --out ../liuqin-stock
+fastboot boot Mu-liuqin.img
 ```
+（纯内存引导，不写入任何分区；长按电源键即可回到原系统。）
 
-### 阶段 2：内核到桌面
+### 3. 阶段 2：构建内核、Userdata 与启动镜像
+- **完整构建（首次装系统卷）**：运行本仓库 Actions → **package**（`.github/workflows/package.yml`），传入 iPadOS 18.7.10 (`22H374`) 的 `ipsw_url`。
+  - 会生成加密的 `userdata.sparse.img`（按 `board.toml` 中 `[userdata]` 的 GPT LBA 区间构建，首次安装需刷写 `userdata`，**会清空平板原数据**）与启动镜像 `liuqin-xnu-initial.img`。
+- **快速仅编内核/Boot（复用已刷 userdata）**：运行 **package** 时设置 `reuse_userdata_run=<已刷 userdata 的 run ID>`（并确保 `ci-volume-layout.json` 与平板已刷卷 UUID 一致），跳过 50+ 分钟的 userdata 构建，仅重编内核与 `liuqin-xnu-initial.img`。
+- **极速仅编用户态 UI dylib（~35 秒）**：修改 `userland/*.c` 后可直接运行 Actions → **build-ui-dylib**（`.github/workflows/build-ui.yml`）。
 
-沿用 pong 的 `package.yml`（macOS runner）：内核、payload 和带 `PONGFAT1` 封装的启动镜像。
-还需要做的：
+### 4. 上机与串口日志抓取
+- 日常测试内核改动**只用纯内存引导**，不刷写 `boot` 分区：
+  ```sh
+  python3 scripts/check-pongfat-crc.py liuqin-xnu-initial.img
+  fastboot boot liuqin-xnu-initial.img
+  ```
+- 若手动修改过 `liuqin-xnu-initial.img` 内的 FAT payload 或 boot-args，**必须**执行 `python3 scripts/check-pongfat-crc.py --fix <img路径>` 重算 `PONGFAT1` CRC32，否则 UEFI 会静默丢弃 payload（详见 [docs/pongfat-crc.zh.md](docs/pongfat-crc.zh.md)）。
+- Windows 抓取 USB-CDC 串口日志：`scripts/capture-pong-usb-console-windows.py`（详见 [docs/USB-LOGGING-PLAN.zh.md](docs/USB-LOGGING-PLAN.zh.md)）。
 
-- `scripts/finalize-pong-adt.py` 和 `package.yml` 改用 liuqin 的路径、8 GiB 内存、`--board liuqin` 和 Cape DTB；
-- `board.toml` 的 `[userdata]` 换成**你这台平板** GPT 里 userdata 分区的起止 LBA（现在还是 pong 的值，安装脚本会比对 GPT，不一致就停下）；
-- 仓库 secret `UNIXNU_UNIQUE_CHIP_ID`（8 位十六进制，只用于生成软件身份）。
-
-**通过标准**：先能进 launchd，再到 SpringBoard（软件渲染，暂时没有触控）。
-
-### 阶段 3：日常功能（向 6S Pro / sheng 看齐）
-
-按顺序：NT36532 触控 → KTZ8866 背光 → GPU（Adreno 730，需要 liuqin 自己签名的 ZAP 固件）→
-Wi-Fi（QCA6490，需要 liuqin 的板级数据）→ 音频（4 颗 CS35L41）→ 电池与充电。
-
-## 风险提示
-
-- 全程只用 `fastboot boot` 在内存里启动，不写 boot 分区；只有阶段 2 安装系统卷时才会写 **userdata**，会清空平板数据。
-- 本仓库不包含 Apple、小米或高通的二进制。CI 产物里带有从 OTA 提取的厂商文件，只以加密 7z 上传、保留 1 天；下载后请删除对应的 run。
-- 在非 Apple 硬件上运行 iPadOS 违反 Apple 软件许可协议，仅用于研究。
+## 风险与声明
+- **数据风险**：刷写 `userdata` 会清空平板上的 Android 数据，请提前完整备份；日常开发调试仅需 `fastboot boot`，无需反复刷写分区。
+- **合规声明**：本仓库仅包含开源适配代码、板级配置与移植记录，不包含任何 Apple、小米或高通的闭源二进制。在非 Apple 硬件上运行 iPadOS 违反 Apple 软件许可协议，本项目仅供技术研究与学习。
 
 ## 致谢
-
-[UniXNU](https://github.com/UniXNU/UniXNU)、[UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong) / uefi-pong、
-[UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)、[Project Silicium](https://github.com/Project-Silicium/Mu-Silicium)，
-以及 liuqin 的前期资料：[1696108518/UniXNU-liuqin](https://github.com/1696108518/UniXNU-liuqin)、
-[1696108518/iPadOS-liuqin](https://github.com/1696108518/iPadOS-liuqin)、
-[yzddmr6/xiaomipad-6pro-mainline](https://github.com/yzddmr6/xiaomipad-6pro-mainline)。
+[UniXNU](https://github.com/UniXNU/UniXNU)、[UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong) / [uefi-pong](https://github.com/Chengdong-Yu/uefi-pong)、[UniXNU-sheng](https://github.com/Chengdong-Yu/UniXNU-sheng)、[Project Silicium](https://github.com/Project-Silicium/Mu-Silicium)，以及 liuqin 前期开源资料：[1696108518/UniXNU-liuqin](https://github.com/1696108518/UniXNU-liuqin)、[1696108518/iPadOS-liuqin](https://github.com/1696108518/iPadOS-liuqin)、[yzddmr6/xiaomipad-6pro-mainline](https://github.com/yzddmr6/xiaomipad-6pro-mainline)。

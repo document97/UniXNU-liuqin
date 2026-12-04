@@ -1,10 +1,11 @@
 # liuqin (the current device of this checkout)
 
-- Read `../HANDOFF.md` for the current state and the next step, and `../PROJECT.md` for the board, the boot chain and the CI layout. The last section of `../HANDOFF.md` covers the backups and recreating the repositories.
-- This checkout is the **liuqin** port (Xiaomi Pad 6 Pro, SM8475), not pong. Keep PongPlatform24 as the shared SM8475 implementation, and keep liuqin's board data in board.toml, configs/ and dts/.
-- liuqin's bootloader is locked until about 2026-11-13: do not flash or write any partition, and use only `fastboot boot` once it is unlocked. The pong-era authorisation below to enter Android and clear userdata does **not** apply to this device.
-- Follow the Pong rules for probes, porting records and source publishing; ignore the pong machine's `/Volumes/PongDev/...` paths, which do not exist here.
-- Builds run on GitHub Actions only (this machine has no clang/make/WSL). If `gh run download` stalls on an artifact, download it from the run page in a browser instead.
+- Read `../HANDOFF.md` for the current state and the next step, and `../PROJECT.md` for the board, the boot chain and the CI layout.
+- This checkout is the **liuqin** port (Xiaomi Pad 6 Pro, SM8475), targeting native 2.8K (`1800x2880`) iPadOS 18.7.10 (`22H374` / Darwin 24). Keep `PongPlatform24` as the shared SM8475 implementation, and keep liuqin's board data in `board.toml`, `configs/`, `dts/`, and `drivers/LiuqinTouch/`.
+- For daily kernel/boot trials, use RAM-only `fastboot boot` (never `fastboot flash boot`). Any local edit to `liuqin-xnu-initial.img` must recompute the `PONGFAT1` CRC32 via `scripts/check-pongfat-crc.py --fix`.
+- Never commit passwords, chip IDs, private logs, or Apple/vendor binaries; encrypted CI artifacts use AES-256 7z (`-mhe=on`).
+- Follow the Pong rules below for probes, porting records and source publishing; ignore the pong machine's `/Volumes/PongDev/...` paths, which do not exist here.
+- Builds run on GitHub Actions (`package.yml` with `reuse_userdata_run` for fast kernel-only builds, `build-ui.yml` for ~35s userland UI dylib builds). If `gh run download` stalls on an artifact, download it from the run page in a browser instead.
 
 # Pong probe policy
 
