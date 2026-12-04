@@ -2466,10 +2466,11 @@ typedef int32_t (*metal_sync_batch_fn)(const uint64_t *,uint32_t,uint32_t,uint64
 static bool metal_sync_installed;
 static bool metal_gmem_checked,metal_gmem_enabled,metal_gmem_patched;
 static bool metal_scanout_opt;
+static bool metal_is_webkit_gpu;
 static Class metal_buf_cls;
 static IMP metal_cb_commit_original,metal_cb_finish_original,metal_newtex_surf_original;
 static SEL metal_sel_surfaces,metal_sel_owners,metal_sel_committed,metal_sel_failed,metal_sel_encfail,metal_sel_status,metal_sel_iosurface;
-static SEL metal_sel_wrapped,metal_sel_set_wrapped,metal_sel_length,metal_sel_iskind,metal_sel_pf,metal_sel_usage;
+static SEL metal_sel_wrapped,metal_sel_set_wrapped,metal_sel_length,metal_sel_iskind,metal_sel_pf,metal_sel_usage,metal_sel_allocsize;
 static void *(*metal_iosurf_base)(void *);
 static size_t (*metal_iosurf_size)(void *);
 static uint32_t (*metal_iosurf_id)(void *);
@@ -2479,43 +2480,126 @@ static size_t (*metal_iosurf_w)(void *);
 static size_t (*metal_iosurf_h)(void *);
 static size_t (*metal_iosurf_row)(void *);
 static size_t (*metal_iosurf_prow)(void *,size_t);
-static void *(*metal_iosurf_pbase)(void *,size_t);
+static const char *(*metal_nmb_last_error)(void);
+static void (*metal_release_idle_imports)(void);
 static metal_sync_batch_fn metal_sync_batch_cached;
-static unsigned metal_sync_reported,metal_scanout_reported,metal_surf_diag_logged;
+static unsigned metal_sync_reported,metal_scanout_reported,metal_surf_diag_logged,metal_surf_fail_logged;
+static unsigned metal_wk_calls,metal_wk_mem_bucket,metal_wk_trim_bucket;
 static uint32_t metal_surf_diag_seen[256];
 static unsigned metal_surf_diag_seen_n;
 static void *metal_scanout_seen[8];
 static unsigned metal_scanout_seen_n;
 
+static void metal_console_log(const char *msg)
+{
+    fputs(msg,stderr);
+    if(metal_is_webkit_gpu) {
+        int fd=open("/dev/console",O_WRONLY|O_NOCTTY);
+        if(fd>=0){(void)write(fd,msg,strlen(msg));close(fd);}
+    }
+}
+
+static void metal_extend_exec_inject(void)
+{
+    char cur[1024]={};
+    size_t sz=sizeof(cur)-1;
+    if(sysctlbyname("kern.exec_inject",cur,&sz,NULL,0)!=0 || !cur[0])return;
+    if(strstr(cur,"com.apple.WebKit.GPU"))return;
+    const char *add=" com.apple.WebKit.GPU";
+    char next[1024]={};
+    const char *semi=strchr(cur,';');
+    if(semi) {
+        size_t head=(size_t)(semi-cur);
+        if(head+strlen(add)+strlen(semi)+1>=sizeof(next))return;
+        memcpy(next,cur,head);
+        memcpy(next+head,add,strlen(add));
+        strlcpy(next+head+strlen(add),semi,sizeof(next)-head-strlen(add));
+    } else {
+        if(strlen(cur)+strlen(add)+1>=sizeof(next))return;
+        snprintf(next,sizeof(next),"%s%s",cur,add);
+    }
+    int rc=sysctlbyname("kern.exec_inject",NULL,NULL,next,strlen(next)+1);
+    fprintf(stderr,"Pong Metal18: exec_inject added com.apple.WebKit.GPU (rc=%d errno=%d)\n",rc,rc?errno:0);
+}
+
 static id metal_newtex_surf_hook(id self,SEL selector,id desc,void *surface,unsigned long plane)
 {
     id tex=((id(*)(id,SEL,id,void *,unsigned long))metal_newtex_surf_original)(self,selector,desc,surface,plane);
     if(!surface)return tex;
+    const char *err1=NULL,*err2=NULL;
+    bool retried=false;
+    if(!tex) {
+        err1=metal_nmb_last_error?metal_nmb_last_error():"?";
+        if(metal_release_idle_imports) {
+            retried=true;
+            metal_release_idle_imports();
+            tex=((id(*)(id,SEL,id,void *,unsigned long))metal_newtex_surf_original)(self,selector,desc,surface,plane);
+            if(!tex)err2=metal_nmb_last_error?metal_nmb_last_error():"?";
+        }
+    }
+    if(metal_is_webkit_gpu) {
+        unsigned calls=__atomic_add_fetch(&metal_wk_calls,1,__ATOMIC_RELAXED);
+        if((calls&15u)==1u) {
+            task_vm_info_data_t vmi={};
+            mach_msg_type_number_t cnt=TASK_VM_INFO_COUNT;
+            if(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vmi,&cnt)==KERN_SUCCESS) {
+                unsigned mb=(unsigned)(vmi.phys_footprint>>20);
+                unsigned bucket=mb/64u;
+                unsigned prev=__atomic_load_n(&metal_wk_mem_bucket,__ATOMIC_RELAXED);
+                if(bucket>prev && __atomic_compare_exchange_n(&metal_wk_mem_bucket,&prev,bucket,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
+                    unsigned long mtl_b=metal_sel_allocsize?((unsigned long(*)(id,SEL))objc_msgSend)(self,metal_sel_allocsize):0;
+                    char mline[192];
+                    snprintf(mline,sizeof(mline),"Pong MemDiag[WebKit.GPU]: phys=%uMiB mtl=%luMiB calls=%u\n",mb,mtl_b>>20,calls);
+                    metal_console_log(mline);
+                }
+                if(mb>=224u && metal_release_idle_imports) {
+                    unsigned tb=mb/32u;
+                    unsigned ptk=__atomic_load_n(&metal_wk_trim_bucket,__ATOMIC_RELAXED);
+                    if(tb>ptk && __atomic_compare_exchange_n(&metal_wk_trim_bucket,&ptk,tb,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))
+                        metal_release_idle_imports();
+                }
+            }
+        }
+    }
     uint32_t sid=metal_iosurf_id?metal_iosurf_id(surface):0;
-    bool seen=false;
-    for(unsigned i=0;i<metal_surf_diag_seen_n;i++)if(metal_surf_diag_seen[i]==sid){seen=true;break;}
-    if(seen && tex)return tex;
-    uint32_t fmt=metal_iosurf_fmt?metal_iosurf_fmt(surface):0;
-    size_t planes=metal_iosurf_planes?metal_iosurf_planes(surface):0;
     size_t w=metal_iosurf_w?metal_iosurf_w(surface):0;
     size_t h=metal_iosurf_h?metal_iosurf_h(surface):0;
-    if(!tex || planes>0 || fmt!=0x42475241u || (w>=256 && h>=256)) {
-        if(!seen && metal_surf_diag_seen_n<256)metal_surf_diag_seen[metal_surf_diag_seen_n++]=sid;
-        if(__atomic_fetch_add(&metal_surf_diag_logged,1,__ATOMIC_RELAXED)<200) {
+    if(!tex || retried) {
+        if(__atomic_fetch_add(&metal_surf_fail_logged,1,__ATOMIC_RELAXED)<80) {
+            uint32_t fmt=metal_iosurf_fmt?metal_iosurf_fmt(surface):0;
+            size_t planes=metal_iosurf_planes?metal_iosurf_planes(surface):0;
             size_t row=(planes && metal_iosurf_prow)?metal_iosurf_prow(surface,(size_t)plane):(metal_iosurf_row?metal_iosurf_row(surface):0);
             size_t alloc=metal_iosurf_size?metal_iosurf_size(surface):0;
             unsigned long mtl_pf=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_pf):0;
             unsigned long mtl_use=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_usage):0;
             void *base=metal_iosurf_base?metal_iosurf_base(surface):NULL;
-            void *pbase=(planes && metal_iosurf_pbase)?metal_iosurf_pbase(surface,(size_t)plane):base;
-            size_t off=(base && pbase && (uintptr_t)pbase>=(uintptr_t)base)?(size_t)((uintptr_t)pbase-(uintptr_t)base):0;
-            const uint32_t *px=(const uint32_t *)base;
-            uint32_t p0=(px && alloc>=16)?px[0]:0,p1=(px && alloc>=16)?px[alloc/8]:0;
-            char f0=(char)((fmt>>24)&0xff),f1=(char)((fmt>>16)&0xff),f2=(char)((fmt>>8)&0xff),f3=(char)(fmt&0xff);
-            if(f0<32||f0>126)f0='?';if(f1<32||f1>126)f1='?';if(f2<32||f2>126)f2='?';if(f3<32||f3>126)f3='?';
-            fprintf(stderr,"Pong SurfDiag: id=%u %zux%zu fmt=%c%c%c%c(%08x) pl=%lu/%zu off=%zu row=%zu alloc=%zu mtlPf=%lu use=0x%lx ok=%d px=%08x/%08x\n",
-                sid,w,h,f0,f1,f2,f3,fmt,plane,planes,off,row,alloc,mtl_pf,mtl_use,tex!=nil,p0,p1);
+            char line[320];
+            snprintf(line,sizeof(line),"Pong SurfFail[%s]: id=%u %zux%zu fmt=%08x pl=%lu/%zu row=%zu alloc=%zu base=%p mtlPf=%lu use=0x%lx retry=%d ok=%d err1=%s err2=%s\n",
+                getprogname(),sid,w,h,fmt,plane,planes,row,alloc,base,mtl_pf,mtl_use,(int)retried,tex!=nil,err1?err1:"-",err2?err2:"-");
+            metal_console_log(line);
         }
+        return tex;
+    }
+    bool safari_tile=(w==1024 || h==1024 || w==776 || w==976 || h==684);
+    if(!safari_tile)return tex;
+    bool seen=false;
+    for(unsigned i=0;i<metal_surf_diag_seen_n;i++)if(metal_surf_diag_seen[i]==sid){seen=true;break;}
+    if(seen)return tex;
+    if(metal_surf_diag_seen_n<256)metal_surf_diag_seen[metal_surf_diag_seen_n++]=sid;
+    if(__atomic_fetch_add(&metal_surf_diag_logged,1,__ATOMIC_RELAXED)<120) {
+        uint32_t fmt=metal_iosurf_fmt?metal_iosurf_fmt(surface):0;
+        size_t planes=metal_iosurf_planes?metal_iosurf_planes(surface):0;
+        size_t row=(planes && metal_iosurf_prow)?metal_iosurf_prow(surface,(size_t)plane):(metal_iosurf_row?metal_iosurf_row(surface):0);
+        size_t alloc=metal_iosurf_size?metal_iosurf_size(surface):0;
+        unsigned long mtl_pf=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_pf):0;
+        unsigned long mtl_use=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_usage):0;
+        void *base=metal_iosurf_base?metal_iosurf_base(surface):NULL;
+        const uint32_t *px=(const uint32_t *)base;
+        uint32_t p0=(px && alloc>=16)?px[0]:0,p1=(px && alloc>=16)?px[alloc/8]:0;
+        char line[256];
+        snprintf(line,sizeof(line),"Pong SurfDiag[%s]: id=%u %zux%zu fmt=%08x pl=%lu/%zu row=%zu alloc=%zu mtlPf=%lu use=0x%lx px=%08x/%08x\n",
+            getprogname(),sid,w,h,fmt,plane,planes,row,alloc,mtl_pf,mtl_use,p0,p1);
+        metal_console_log(line);
     }
     return tex;
 }
@@ -2659,18 +2743,24 @@ static void metal_sync_surfaces(id cb,uint32_t phase)
         if(n==64) {
             uint64_t covered=0;
             int32_t rc=batch(words,n,phase,&covered);
-            if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0)
-                fprintf(stderr,"Pong Metal18: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
-                    phase,n,(unsigned long long)covered);
+            if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0) {
+                char msg[160];
+                snprintf(msg,sizeof(msg),"Pong Metal18[%s]: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
+                    getprogname(),phase,n,(unsigned long long)covered);
+                metal_console_log(msg);
+            }
             n=0;
         }
     }
     if(n>0) {
         uint64_t covered=0;
         int32_t rc=batch(words,n,phase,&covered);
-        if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0)
-            fprintf(stderr,"Pong Metal18: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
-                phase,n,(unsigned long long)covered);
+        if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0) {
+            char msg[160];
+            snprintf(msg,sizeof(msg),"Pong Metal18[%s]: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
+                getprogname(),phase,n,(unsigned long long)covered);
+            metal_console_log(msg);
+        }
     }
     if(vals!=stack_vals)free(vals);
 }
@@ -2757,7 +2847,11 @@ static void metal_iosurface_sync_policy(void)
     metal_sel_iosurface=s_iosurf;
     metal_iosurf_base=base_fn;
     metal_iosurf_size=size_fn;
-    if(strcmp(getprogname(),"backboardd")==0) {
+    const char *prog=getprogname();
+    bool is_bb=prog && strcmp(prog,"backboardd")==0;
+    bool is_wkgpu=prog && strcmp(prog,"com.apple.WebKit.GPU")==0;
+    metal_is_webkit_gpu=is_wkgpu;
+    if(is_bb) {
         Class buf=objc_lookUpClass("NBBuffer");
         SEL s_owners=sel_registerName("resourceOwners");
         SEL s_wrap=sel_registerName("wrapped");
@@ -2778,6 +2872,8 @@ static void metal_iosurface_sync_policy(void)
             metal_sel_iskind=s_kind;
             metal_scanout_opt=true;
         }
+    }
+    if(is_bb || is_wkgpu) {
         Class dev=objc_lookUpClass("NativeBridgeMetalDevice");
         const char *dev_name="NativeBridgeMetalDevice";
         if(!dev){dev=objc_lookUpClass("NBDeviceMethods");dev_name="NBDeviceMethods";}
@@ -2791,12 +2887,26 @@ static void metal_iosurface_sync_policy(void)
             metal_iosurf_h=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetHeight");
             metal_iosurf_row=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetBytesPerRow");
             metal_iosurf_prow=(size_t(*)(void *,size_t))dlsym(RTLD_DEFAULT,"IOSurfaceGetBytesPerRowOfPlane");
-            metal_iosurf_pbase=(void *(*)(void *,size_t))dlsym(RTLD_DEFAULT,"IOSurfaceGetBaseAddressOfPlane");
             metal_sel_pf=sel_registerName("pixelFormat");
             metal_sel_usage=sel_registerName("usage");
+            metal_sel_allocsize=sel_registerName("currentAllocatedSize");
             metal_newtex_surf_original=method_getImplementation(mt);
+            Dl_info dli={0};
+            if(dladdr((void *)metal_newtex_surf_original,&dli) && dli.dli_fname) {
+                void *mh=dlopen(dli.dli_fname,RTLD_NOW|RTLD_NOLOAD);
+                if(mh) {
+                    metal_nmb_last_error=(const char *(*)(void))dlsym(mh,"nmb_last_error");
+                    metal_release_idle_imports=(void (*)(void))dlsym(mh,"native_bridge_metal_release_idle_imports");
+                    dlclose(mh);
+                }
+            }
+            if(!metal_nmb_last_error)metal_nmb_last_error=(const char *(*)(void))dlsym(RTLD_DEFAULT,"nmb_last_error");
+            if(!metal_release_idle_imports)metal_release_idle_imports=(void (*)(void))dlsym(RTLD_DEFAULT,"native_bridge_metal_release_idle_imports");
             method_setImplementation(mt,(IMP)metal_newtex_surf_hook);
-            fprintf(stderr,"Pong SurfDiag: installed backboardd IOSurface probe on %s\n",dev_name);
+            char iline[192];
+            snprintf(iline,sizeof(iline),"Pong SurfDiag[%s]: probe installed on %s (err=%d trim=%d)\n",
+                prog,dev_name,metal_nmb_last_error!=NULL,metal_release_idle_imports!=NULL);
+            metal_console_log(iline);
         }
     }
     metal_cb_commit_original=method_getImplementation(m_commit);
@@ -2804,7 +2914,12 @@ static void metal_iosurface_sync_policy(void)
     method_setImplementation(m_commit,(IMP)metal_cb_commit_hook);
     method_setImplementation(m_finish,(IMP)metal_cb_finish_hook);
     metal_sync_installed=true;
-    fprintf(stderr,"Pong Metal18: installed NBCommandBuffer IOSurface sync shim (scanout_opt=%d)\n",(int)metal_scanout_opt);
+    {
+        char sline[160];
+        snprintf(sline,sizeof(sline),"Pong Metal18[%s]: installed NBCommandBuffer IOSurface sync shim (scanout_opt=%d)\n",
+            prog?prog:"?",(int)metal_scanout_opt);
+        metal_console_log(sline);
+    }
 }
 
 static void keyboard_app_image(const struct mach_header *header,intptr_t slide)
@@ -2941,6 +3056,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         software_composition=boot_option("pong_ui_software=1");
         scanout_format=true;
         backboard_container();
+        metal_extend_exec_inject();
         _dyld_register_func_for_add_image(brightness18_image);
         pong_touch_start();
     }
