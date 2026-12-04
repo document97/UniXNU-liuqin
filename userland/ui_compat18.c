@@ -2519,7 +2519,7 @@ static void metal_extend_exec_inject(void)
         snprintf(next,sizeof(next),"%s%s",cur,add);
     }
     int rc=sysctlbyname("kern.exec_inject",NULL,NULL,next,strlen(next)+1);
-    fprintf(stderr,"Pong Metal18: exec_inject added com.apple.WebKit.GPU (rc=%d errno=%d)\n",rc,rc?errno:0);
+    fprintf(stderr,"Pong Metal18[%s]: exec_inject added com.apple.WebKit.GPU (rc=%d errno=%d)\n",getprogname(),rc,rc?errno:0);
 }
 
 static id metal_newtex_surf_hook(id self,SEL selector,id desc,void *surface,unsigned long plane)
@@ -2992,6 +2992,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
     (void)dup2(2,1);setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
     fprintf(stderr,"Pong iPadOS18 adapter: %s (22H374)\n",name);
     if(!strcmp(name,"wifid")) {
+        metal_extend_exec_inject();
         if(access("/System/Library/LaunchDaemons/dev.unixnu.pong.wifi-bootstrap.plist",F_OK)!=0) {
             const char *wb=access("/pong/wifi-bootstrap",X_OK)==0?"/pong/wifi-bootstrap":
                 (access("/private/var/pong/wifi-bootstrap",X_OK)==0?"/private/var/pong/wifi-bootstrap":NULL);
@@ -3043,6 +3044,7 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         (void)sigaction(SIGABRT,&action,NULL);
     }
     if(strcmp(name,"usermanagerd")==0) {
+        metal_extend_exec_inject();
         initialize_persona_manifest();return;
     }
     if(strcmp(name,"SpringBoard")==0) {
