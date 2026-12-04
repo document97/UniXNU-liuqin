@@ -16,7 +16,41 @@
  		lck_mtx_lock(&exec_inject_lock);
  		strlcpy(exec_inject_conf, conf, sizeof(exec_inject_conf));
  		lck_mtx_unlock(&exec_inject_lock);
-@@ -7859,6 +7868,8 @@
+@@ -5995,6 +6004,17 @@
+ SYSCTL_PROC(_kern, OID_AUTO, exec_inject, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_exec_inject, "A", "LIBRARY NAME... [; LIBRARY NAME...]");
+ 
++static bool
++pong_path_has(const char *path, const char *needle)
++{
++	size_t nlen = strlen(needle);
++	for (size_t i = 0; i < 1024 && path[i] != '\0'; i++) {
++		if (path[i] == needle[0] && strncmp(path + i, needle, nlen) == 0)
++			return true;
++	}
++	return false;
++}
++
+ static bool
+ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ {
+@@ -6021,6 +6041,15 @@
+ 			if ((size_t)(p - word) == imgp->ip_ndp->ni_cnd.cn_namelen &&
+ 			    p != word && strncmp(word, name, p - word) == 0) matched = true;
+ 		}
++		if (!matched && liblen >= 18 &&
++		    strncmp(library + liblen - 18, "libpong-ui18.dylib", 18) == 0 &&
++		    imgp->ip_ndp->ni_cnd.cn_pnbuf != NULL) {
++			const char *fullpath = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++			if (pong_path_has(fullpath, ".app/") &&
++			    !pong_path_has(fullpath, ".appex/") &&
++			    !pong_path_has(fullpath, ".xpc/"))
++				matched = true;
++		}
+ 		if (matched && liblen && *library == '/') {
+ 			if (used + (any ? 1 : 0) + liblen >= size) return false;
+ 			if (any) env[used++] = ':';
+@@ -7859,6 +7888,8 @@
  	if (PE_parse_boot_argn("pong_init_path", pong_init_path, sizeof(pong_init_path))) {
  		if (strcmp(pong_init_path, "/pong/init") != 0)
  			panic("Unsupported Pong init path");

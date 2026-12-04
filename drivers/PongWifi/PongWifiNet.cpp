@@ -260,6 +260,10 @@ void on_rx(const uint8_t *eth, size_t length) {
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  // XNU's dlil_input does not tap BPF for KPI drivers. Tap inbound frames
+  // before stripping the Ethernet header so IPConfiguration's arp_session
+  // (router ARP verification and ACD) receives ARP replies immediately.
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
   const errno_t e = ifnet_input(gIf, m, &inc);
@@ -271,6 +275,7 @@ const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_l
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
+    bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);
     uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);
     note_frame(frame, length, true);
     if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");

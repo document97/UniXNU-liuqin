@@ -39,8 +39,9 @@ namespace {
 #include "../NativeUfs/SmmuTakeover.h"
 constexpr uint64_t Iova=0xa0000000;
 constexpr unsigned MsiAddressLo=0x820, MsiAddressHi=0x824, MsiEnable=0x828, MsiMask=0x82c, MsiStatus=0x830;
-// SM8450/SM8475 PCIe0 DesignWare iMSI msi0 line is GIC SPI 141 (SPI 140 is the PARF global line).
-constexpr unsigned PcieMsi0Intid=32+141;
+// SM8475 PCIe0 global interrupt (int_global_int in Cape DTB) is GIC SPI 140;
+// PARF_INT_ALL_MASK (0x22c) bit 23 routes DesignWare iMSI msi0 into SPI 140.
+constexpr unsigned PcieGlobalIntid=32+140, ParfMsi0=1u<<23;
 constexpr size_t ArenaBytes=64*1024*1024, TableBytes=512*1024;
 struct Window {
  IOMemoryMap *map=nullptr; volatile uint8_t *v=nullptr; size_t n=0;
@@ -473,19 +474,68 @@ bool isolation() {
  dmaOwned=true;log(6,"exclusive SID1c01 native4K DMA and retained MSI landing page established");return true;
 }
 struct Block {uint32_t at,bytes;bool used;};Block blocks[16384];unsigned blockCount;
+constexpr size_t SlabChunkBytes=256*1024;
+constexpr unsigned SlabMaxChunks=ArenaBytes/SlabChunkBytes;
+constexpr uint32_t SlabSlotSize[2]={2048,4096};
+uint8_t chunkClass[SlabMaxChunks];
+uint32_t *slabFree[2];
+unsigned slabFreeCount[2],slabFreeCap[2],slabChunks[2];
 size_t dmaUsed,dmaPeak;unsigned dmaFails;
-void *dmaAlloc(size_t n,uint64_t *bus) {
- if(!bus||!n||n>ArenaBytes){dmaFails++;return nullptr;}n=(n+63)&~size_t(63);if(n>=4096)n=(n+4095)&~size_t(4095);
- uint32_t align=64;if(n>=4096){align=4096;while(align<n)align<<=1;}
- for(unsigned i=0;i<blockCount;i++){auto b=blocks[i];if(b.used)continue;uint64_t addr=Iova+4096+b.at;uint32_t pad=uint32_t((-addr)&(align-1));if(n>b.bytes||pad>b.bytes-n)continue;
-  unsigned extra=(pad?1:0)+(b.bytes>pad+n?1:0);if(blockCount+extra>16384){if(++dmaFails<=16)IOLog("PongWifi: dmaAlloc blocks full n=%zu blocks=%u used=%zu\n",n,blockCount,dmaUsed);return nullptr;}
+bool dmaAllocBlock(size_t n,uint32_t align,bool alignOff,uint32_t *outOff) {
+ for(unsigned i=0;i<blockCount;i++){auto b=blocks[i];if(b.used)continue;
+  uint64_t addr=alignOff?uint64_t(b.at):(Iova+4096+b.at);
+  uint32_t pad=uint32_t((-addr)&(align-1));
+  if(n>b.bytes||pad>b.bytes-n)continue;
+  unsigned extra=(pad?1:0)+(b.bytes>pad+n?1:0);
+  if(blockCount+extra>16384){if(++dmaFails<=16)IOLog("PongWifi: dmaAlloc blocks full n=%zu blocks=%u used=%zu\n",n,blockCount,dmaUsed);return false;}
   memmove(blocks+i+extra,blocks+i,(blockCount-i)*sizeof(Block));blockCount+=extra;unsigned at=i;
-  if(pad)blocks[at++]={b.at,pad,false};blocks[at]={b.at+pad,uint32_t(n),true};if(b.bytes>pad+n)blocks[at+1]={uint32_t(b.at+pad+n),uint32_t(b.bytes-pad-n),false};
-  dmaUsed+=n;if(dmaUsed>dmaPeak)dmaPeak=dmaUsed;
-  *bus=Iova+4096+b.at+pad;void *p=arenaVa+b.at+pad;bzero(p,n);return p;
- }if(++dmaFails<=16)IOLog("PongWifi: dmaAlloc OOM n=%zu blocks=%u used=%zu\n",n,blockCount,dmaUsed);return nullptr;
+  if(pad)blocks[at++]={b.at,pad,false};blocks[at]={b.at+pad,uint32_t(n),true};
+  if(b.bytes>pad+n)blocks[at+1]={uint32_t(b.at+pad+n),uint32_t(b.bytes-pad-n),false};
+  *outOff=b.at+pad;return true;
+ }
+ return false;
 }
-void dmaFree(size_t,void *p,uint64_t) {uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);for(unsigned i=0;i<blockCount;i++)if(blocks[i].at==off&&blocks[i].used){if(dmaUsed>=blocks[i].bytes)dmaUsed-=blocks[i].bytes;blocks[i].used=false;if(i+1<blockCount&&!blocks[i+1].used){blocks[i].bytes+=blocks[i+1].bytes;memmove(blocks+i+1,blocks+i+2,(blockCount-i-2)*sizeof(Block));--blockCount;}if(i&&!blocks[i-1].used){blocks[i-1].bytes+=blocks[i].bytes;memmove(blocks+i,blocks+i+1,(blockCount-i-1)*sizeof(Block));--blockCount;}return;}}
+void *dmaAlloc(size_t n,uint64_t *bus) {
+ if(!bus||!n||n>ArenaBytes){dmaFails++;return nullptr;}
+ n=(n+63)&~size_t(63);if(n>=4096)n=(n+4095)&~size_t(4095);
+ if(n<=4096&&slabFree[0]&&slabFree[1]) {
+  const unsigned cls=n<=2048?0u:1u;
+  const uint32_t slot=SlabSlotSize[cls];
+  if(!slabFreeCount[cls]) {
+   uint32_t chunkOff=0;
+   if(dmaAllocBlock(SlabChunkBytes,uint32_t(SlabChunkBytes),true,&chunkOff)) {
+    const unsigned idx=chunkOff>>18;
+    const unsigned slots=SlabChunkBytes/slot;
+    chunkClass[idx]=uint8_t(cls+1);slabChunks[cls]++;
+    for(unsigned s=slots;s>0&&slabFreeCount[cls]<slabFreeCap[cls];--s)
+     slabFree[cls][slabFreeCount[cls]++]=chunkOff+(s-1)*slot;
+   }
+  }
+  if(slabFreeCount[cls]) {
+   const uint32_t off=slabFree[cls][--slabFreeCount[cls]];
+   dmaUsed+=slot;if(dmaUsed>dmaPeak)dmaPeak=dmaUsed;
+   *bus=Iova+4096+off;void *p=arenaVa+off;bzero(p,n);return p;
+  }
+ }
+ uint32_t align=64;if(n>=4096){align=4096;while(align<n)align<<=1;}
+ uint32_t off=0;
+ if(!dmaAllocBlock(n,align,false,&off)){if(++dmaFails<=16)IOLog("PongWifi: dmaAlloc OOM n=%zu blocks=%u used=%zu\n",n,blockCount,dmaUsed);return nullptr;}
+ dmaUsed+=n;if(dmaUsed>dmaPeak)dmaPeak=dmaUsed;
+ *bus=Iova+4096+off;void *p=arenaVa+off;bzero(p,n);return p;
+}
+void dmaFree(size_t,void *p,uint64_t) {
+ if(!p)return;
+ uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);
+ if(off>=ArenaBytes)return;
+ const uint8_t tag=chunkClass[off>>18];
+ if(tag==1||tag==2) {
+  const unsigned cls=tag-1;
+  if(dmaUsed>=SlabSlotSize[cls])dmaUsed-=SlabSlotSize[cls];
+  if(slabFreeCount[cls]<slabFreeCap[cls])slabFree[cls][slabFreeCount[cls]++]=uint32_t(off);
+  return;
+ }
+ for(unsigned i=0;i<blockCount;i++)if(blocks[i].at==off&&blocks[i].used){if(dmaUsed>=blocks[i].bytes)dmaUsed-=blocks[i].bytes;blocks[i].used=false;if(i+1<blockCount&&!blocks[i+1].used){blocks[i].bytes+=blocks[i+1].bytes;memmove(blocks+i+1,blocks+i+2,(blockCount-i-2)*sizeof(Block));--blockCount;}if(i&&!blocks[i-1].used){blocks[i-1].bytes+=blocks[i].bytes;memmove(blocks+i,blocks+i+1,(blockCount-i-1)*sizeof(Block));--blockCount;}return;}
+}
 uint64_t dmaMap(void *p,size_t n,int) {uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);return off<ArenaBytes&&n<=ArenaBytes-off?Iova+4096+off:0;}
 void dmaSync(uint64_t bus,size_t n,int) {if(bus<Iova+4096||bus-(Iova+4096)>=ArenaBytes||n>ArenaBytes-(bus-(Iova+4096)))return;__asm__ volatile("dsb sy":::"memory");}
 
@@ -549,9 +599,10 @@ void waitWorker(unsigned ms) {
 void irq(void *) {
  unsigned pending=dbi.r(MsiStatus);
  if(pending){dbi.w(MsiStatus,pending);__atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELAXED);}
+ parf.w(0x228,ParfMsi0);
  static unsigned empty;
  empty=pending?0:empty+1;
- if(empty>=100000){dbi.w(MsiEnable,0);}
+ if(empty>=100000){dbi.w(MsiEnable,0);parf.w(0x22c,parf.r(0x22c)&~ParfMsi0);}
  signalWorker();
 }
 void worker(void *,wait_result_t) {
@@ -565,18 +616,24 @@ void worker(void *,wait_result_t) {
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
  dbi.w(MsiEnable,0);dbi.w(MsiMask,~0u);dbi.w(MsiStatus,~0u);
  dbi.w(MsiAddressLo,unsigned(Iova));dbi.w(MsiAddressHi,unsigned(Iova>>32));
- parf.w(0x22c,0);
+ parf.w(0x22c,0);parf.w(0x228,ParfMsi0);
  {uint32_t ctl=0;uint64_t route=0;
-  if(armcpu_spi_attach(PcieMsi0Intid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI141 MSI receiver attach failed");goto done;}}
- dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);
- log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI141");
+  if(armcpu_spi_attach(PcieGlobalIntid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI140 MSI receiver attach failed");goto done;}}
+ dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);parf.w(0x22c,ParfMsi0);
+ log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI140 (page-aligned Iova)");
  blocks[0]={0,uint32_t(ArenaBytes),false};blockCount=1;dmaUsed=0;dmaPeak=0;dmaFails=0;
+ bzero(chunkClass,sizeof chunkClass);
+ slabFreeCap[0]=SlabMaxChunks*(SlabChunkBytes/SlabSlotSize[0]);
+ slabFreeCap[1]=SlabMaxChunks*(SlabChunkBytes/SlabSlotSize[1]);
+ slabFree[0]=static_cast<uint32_t *>(IOMallocData(slabFreeCap[0]*sizeof(uint32_t)));
+ slabFree[1]=static_cast<uint32_t *>(IOMallocData(slabFreeCap[1]*sizeof(uint32_t)));
+ slabFreeCount[0]=slabFreeCount[1]=slabChunks[0]=slabChunks[1]=0;
  {static const lx_platform platform={now,sleep,poll,log,halt,alloc,freeHeap,dmaAlloc,dmaFree,dmaMap,dmaSync,fwGet};
   static nw_board board;board={const_cast<uint8_t *>(bar.v),0x200000,0x1103,uint16_t(msiCap),800,cfgRead,cfgWrite,msiTarget,mapPhys};
   if(cfgWrite(4,2,6))goto done;
   initDeadline=now()+90000;int r=nw_wifi_start(&platform,&board);if(r){IOLog("PongWifi: ath11k start failed=%d\n",r);goto done;}
   dbi.w(MsiAddressLo,unsigned(Iova));dbi.w(MsiAddressHi,unsigned(Iova>>32));
-  dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);
+  dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);parf.w(0x22c,ParfMsi0);
  }
  {bool net=false,irqSeen=false;uint64_t sliceStart=nowNs(),nextDiag=0;
   auto *msiSink=static_cast<volatile uint32_t *>(msiPage->getBytesNoCopy());
@@ -592,9 +649,9 @@ void worker(void *,wait_result_t) {
    const uint64_t curMs=now();
    if(curMs>=nextDiag){
     nextDiag=curMs+30000;
-    IOLog("PongWifi: diag msi=%u dbi(addr=%x en=%x mask=%x st=%x) cfg(ctrl=%x lo=%x) sink=%x dma(blk=%u used=%uKiB peak=%uKiB fail=%u)\n",
+    IOLog("PongWifi: diag msi=%u dbi(addr=%x en=%x mask=%x st=%x) parf(st=%x m=%x) sink=%x dma(blk=%u slab=%u/%u used=%uKiB peak=%uKiB fail=%u)\n",
      __atomic_load_n(&msiArrivals,__ATOMIC_RELAXED),dbi.r(MsiAddressLo),dbi.r(MsiEnable),dbi.r(MsiMask),dbi.r(MsiStatus),
-     cfg.r(msiCap),cfg.r(msiCap+4),msiSink?*msiSink:0u,blockCount,unsigned(dmaUsed>>10),unsigned(dmaPeak>>10),dmaFails);
+     parf.r(0x224),parf.r(0x22c),msiSink?*msiSink:0u,blockCount,slabChunks[0],slabChunks[1],unsigned(dmaUsed>>10),unsigned(dmaPeak>>10),dmaFails);
    }
    if(!busy){waitWorker(irqSeen?10:1);sliceStart=nowNs();}
    else if(nowNs()-sliceStart>=2000000ULL){thread_yield_to_preemption();sliceStart=nowNs();}

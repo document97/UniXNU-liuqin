@@ -2611,6 +2611,26 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
     }
 }
 
+static void keyboard_app_image(const struct mach_header *header,intptr_t slide)
+{
+    (void)header;(void)slide;
+    keyboard_touch_policy();
+    keyboard_traits_policy();
+}
+static bool known_system_process(const char *name)
+{
+    static const char *const known[]={
+        "SpringBoard","Preferences","MobilePhone","backboardd","wifid",
+        "PowerUIAgent","SBRendererService","contextstored","PosterBoard",
+        "CollectionsPoster","LegacyPoster","WallpaperSettingsIntents",
+        "runningboardd","installd","pkd","lsd","usermanagerd",
+        "containermanagerd","containermanagerd_system"
+    };
+    for(unsigned i=0;i<sizeof(known)/sizeof(known[0]);i++)
+        if(!strcmp(name,known[i]))return true;
+    return false;
+}
+
 __attribute__((constructor)) static void pong_ui18_start(void)
 {
     const char *name=getprogname();
@@ -2625,7 +2645,18 @@ __attribute__((constructor)) static void pong_ui18_start(void)
         _dyld_register_func_for_add_image(keyboard_inputui_image);
         return; // Do not import SpringBoard/status-bar/container hooks here.
     }
-    if(!strcmp(name,"Sileo")){sileo_directories();return;}
+    if(!strcmp(name,"Sileo")) {
+        sileo_directories();
+        _dyld_register_func_for_add_image(keyboard_app_image);
+        return;
+    }
+    if(!known_system_process(name)) {
+        // Lightweight GUI-app path (Spotlight, MobileSafari, Notes, third-party .app):
+        // apply only the 2.8K touch/derived-keyboard geometry policy without
+        // touching stdout/stderr, compositor, or daemon container hooks.
+        _dyld_register_func_for_add_image(keyboard_app_image);
+        return;
+    }
     if(!strcmp(name,"SpringBoard")) {
         keyboard_retire_old_images();
         keyboard_defaults();_dyld_register_func_for_add_image(keyboard_native_image);
