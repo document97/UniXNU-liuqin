@@ -2,12 +2,12 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index 5372d98..1152457 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -143,6 +143,41 @@
+@@ -143,6 +143,48 @@
  #if defined(PONG)
  extern void pong_ramoops_diagnostic_write(const char *, int);
 +extern void pong_ramoops_console_write(const char *, int);
  
-+/* liuqin: weak defaults for two hooks of optional Pong components, so a
++/* liuqin: weak defaults for hooks of optional Pong components, so a
 + * kernel built with XNU_PONG_RAMOOPS_CONSOLE=0 and without the PongPower
 + * aggregate links. A strong definition, when that component is built,
 + * replaces each one:
@@ -19,6 +19,8 @@ index 5372d98..1152457 100644
 + *   lock Power/USB/WLAN share for the Apps SMMU. NativeUfs imports them weakly
 + *   for its storage-only profile, where it is the single SMMU owner; a static
 + *   kernel link still needs a definition, and this one grants the lease.
++ * - pong_usb_panic_flush: PongPower.cpp (PongUsbDevice.h), synchronously
++ *   drains ramoops over DWC3 USB-CDC when XNU panics and halts other CPUs.
 + */
 +__attribute__((weak)) void
 +pong_ramoops_diagnostic_write(const char *text __unused, int length __unused)
@@ -38,6 +40,11 @@ index 5372d98..1152457 100644
 +
 +__attribute__((weak)) void
 +pong_smmu_lease_unlock(void)
++{
++}
++
++__attribute__((weak)) void
++pong_usb_panic_flush(unsigned max_ms __unused)
 +{
 +}
 +

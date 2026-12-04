@@ -547,6 +547,64 @@ static void worker(void *,wait_result_t) {
  } else {report("initialization unavailable; normal boot continues");}
  thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);
 }
+static void panicFlush(unsigned maxMs) {
+ static volatile uint32_t panicBusy;
+ if(__atomic_exchange_n(&panicBusy,1,__ATOMIC_ACQUIRE))return;
+ if(configured && cableConnected && !failed && core.p && dma.p && log.p && log.r(0)==0x43474244) {
+  constexpr uint32_t capacity=0x200000-12;
+  const unsigned loops=maxMs?maxMs*20:2000;
+  for(unsigned step=0;step<loops;++step) {
+   unsigned count=core.r(DWC3_GEVNTCOUNT(0))&0xfffc;
+   if(count>4096) {
+    core.w(DWC3_GEVNTCOUNT(0),4096);eventOffset=0;break;
+   }
+   bool disconnected=false;
+   for(unsigned done=0;done<count;done+=4) {
+    auto event=dma.r(eventOffset);eventOffset=(eventOffset+4)&4095;
+    if(!(event&1)) {
+     unsigned ep=(event>>1)&31,kind=(event>>6)&15;
+     if(ep==3 && kind==DWC3_DEPEVT_XFERCOMPLETE){txActive=false;logCursor=txEnd;}
+    } else if(((event>>8)&15)==0) {
+     configured=false;disconnected=true;
+    }
+   }
+   if(count)core.w(DWC3_GEVNTCOUNT(0),count);
+   if(disconnected)break;
+   uint32_t start=log.r(4),size=log.r(8);
+   if(start>=capacity || size>capacity)break;
+   if(!logReady){logCursor=(start+(size>65536?size-65536:0))%capacity;logReady=true;}
+   uint32_t end=(start+size)%capacity;
+   unsigned available=(end+capacity-logCursor)%capacity;
+   if(!available && !txActive)break;
+   if(!txActive && available) {
+    unsigned length=available>1024?1024:available;
+    if(length>=packet && !(length%packet))--length;
+    auto source=(volatile uint8_t *)log.p+12;auto target=bytes(TxData);
+    for(unsigned i=0;i<length;i++)target[i]=source[(logCursor+i)%capacity];
+    txEnd=(logCursor+length)%capacity;
+    auto p=(volatile uint32_t *)bytes(TxTrb);uint64_t address=physical+TxData;
+    p[0]=uint32_t(address);p[1]=uint32_t(address>>32);p[2]=length;
+    __asm__ volatile("dsb sy":::"memory");
+    p[3]=DWC3_TRBCTL_NORMAL|DWC3_TRB_CTRL_LST|DWC3_TRB_CTRL_IOC|DWC3_TRB_CTRL_HWO;
+    __asm__ volatile("dsb sy":::"memory");address=physical+TxTrb;
+    core.w(DWC3_DEPCMDPAR0(3),uint32_t(address>>32));
+    core.w(DWC3_DEPCMDPAR1(3),uint32_t(address));
+    core.w(DWC3_DEPCMDPAR2(3),0);
+    core.w(DWC3_DEPCMD(3),DWC3_DEPCMD_STARTTRANSFER|DWC3_DEPCMD_CMDACT);
+    bool ok=false;
+    for(unsigned i=0;i<1000;i++) {
+     auto v=core.r(DWC3_DEPCMD(3));
+     if(!(v&DWC3_DEPCMD_CMDACT)){ok=!DWC3_DEPCMD_STATUS(v);break;}
+     IODelay(1);
+    }
+    if(!ok)break;
+    txActive=true;
+   }
+   IODelay(50);
+  }
+ }
+ __atomic_store_n(&panicBusy,0,__ATOMIC_RELEASE);
+}
 static void start() {
  unsigned enabled=0;
  if(!PE_parse_boot_argn("pong_usb",&enabled,sizeof(enabled)) || enabled!=1) {

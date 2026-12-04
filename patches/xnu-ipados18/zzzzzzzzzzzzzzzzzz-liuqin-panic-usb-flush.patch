@@ -1,0 +1,47 @@
+diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_console.h
+--- a/osfmk/arm64/pong_ramoops_console.h
++++ b/osfmk/arm64/pong_ramoops_console.h
+@@ -58,12 +58,23 @@
+ 	__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
+ }
+ 
++extern boolean_t panic_active(void);
++extern void pong_usb_panic_flush(unsigned max_ms);
++static volatile uint32_t pong_ramoops_panic_claimed;
++
+ void pong_ramoops_console_write(const char *, int);
+ void
+ pong_ramoops_console_write(const char *text, int length)
+ {
+-	if (!text || length <= 0 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
++	const boolean_t in_panic = panic_active();
++	if (!text || length <= 0 || !pong_ramoops_base) {
++		return;
++	}
++	if (in_panic && !__atomic_exchange_n(&pong_ramoops_panic_claimed, 1, __ATOMIC_ACQUIRE)) {
++		/* A halted CPU may have been frozen mid-write; reclaim the ring once for the panic log. */
++		__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
++	}
++	if (__atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
+ 		return;
+ 	}
+ 
+@@ -114,6 +126,17 @@
+ 	pong_ramoops_start = new_start;
+ 	pong_ramoops_size = new_size;
+ 	__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
++	if (in_panic) {
++		boolean_t flush = (length >= 64);
++		for (int i = 0; !flush && i < length; i++) {
++			if (text[i] == '\n') {
++				flush = TRUE;
++			}
++		}
++		if (flush) {
++			pong_usb_panic_flush(250);
++		}
++	}
+ }
+ 
+ int

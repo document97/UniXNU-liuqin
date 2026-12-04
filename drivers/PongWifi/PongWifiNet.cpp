@@ -119,7 +119,7 @@ uint32_t gLogged[256 / 32];
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(int level, const char *fmt, ...) {
-  char line[160]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+  char line[240]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
   native_wifi_logf(level, "%s", line);
 }
 
@@ -197,14 +197,28 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
   if (type == 0x0806) {
     k.arp++; static unsigned shown[2];
-    if (n >= 42 && shown[out]++ < 12) log(6, "wifi-net: arp %s op %u %u.%u.%u.%u asks %u.%u.%u.%u", dir, e[21], e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41]);
+    if (n >= 42 && shown[out]++ < 20)
+      log(6, "wifi-net: arp %s n=%u dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x op=%u sha=%02x:%02x:%02x:%02x:%02x:%02x %u.%u.%u.%u->%u.%u.%u.%u",
+          dir, static_cast<unsigned>(n), e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11], e[21],
+          e[22], e[23], e[24], e[25], e[26], e[27], e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41]);
     return; }
   if (type == 0x86dd) { k.ip6++; return; }
   if (type != 0x0800 || n < 34) { k.other++; return; }
   k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
-  if (ip[9] != 17 || n < 14 + ihl + 8) return;
-  const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
-  if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
+  const unsigned proto = ip[9];
+  const bool hasPorts = (proto == 6 || proto == 17) && n >= 14 + ihl + 4;
+  const unsigned sp = hasPorts ? (ip[ihl] << 8 | ip[ihl + 1]) : 0;
+  const unsigned dp = hasPorts ? (ip[ihl + 2] << 8 | ip[ihl + 3]) : 0;
+  const bool isDhcp = proto == 17 && hasPorts && n >= 14 + ihl + 8 && ((sp == 67 || sp == 68) && (dp == 67 || dp == 68));
+  if (!isDhcp) {
+    static unsigned shownIp[2];
+    if (shownIp[out]++ < 20)
+      log(6, "wifi-net: ip4 %s n=%u dst=%02x:%02x:%02x:%02x:%02x:%02x p=%u %u.%u.%u.%u:%u->%u.%u.%u.%u:%u",
+          dir, static_cast<unsigned>(n), e[0], e[1], e[2], e[3], e[4], e[5], proto,
+          ip[12], ip[13], ip[14], ip[15], sp, ip[16], ip[17], ip[18], ip[19], dp);
+    return;
+  }
+  const uint8_t *udp = ip + ihl;
   k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
   for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
   static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)
@@ -715,6 +729,26 @@ void log_traffic() {
   log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u", gRxNoBuffer, gRxChains, gRxLongest);
 }
 
+void trafficLog(void *, wait_result_t) {
+  uint64_t lastIn = 0; uint32_t lastFrames = 0; unsigned stalled = 0;
+  for (unsigned second = 1;; ++second) {
+    IOSleep(1000);
+    if (!gIf) continue;
+    nw_wifi_status st; nw_wifi_status_get(&st);
+    if (st.state != NW_STA_UP) { stalled = 0; continue; }
+    struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
+    const bool moving = stats.packets_in != lastIn, offered = gRxFrames != lastFrames;
+    lastIn = stats.packets_in; lastFrames = gRxFrames;
+    if (moving) { stalled = 0; }
+    else if (offered) {
+      if (++stalled > gStall.longest) gStall.longest = stalled;
+      if (stalled == 1) gStall.count++;
+      if (stalled == 2) log(4, "wifi-net: dlil_input_en0 stalled (%u s, offered=%u, in=%llu)", stalled, gRxFrames, static_cast<unsigned long long>(stats.packets_in));
+    }
+    if (second % 5 == 0) log_traffic();
+  }
+}
+
 }  // namespace
 
 // Install worker callbacks before nw_wifi_start. The interface and its MAC
@@ -770,6 +804,7 @@ extern "C" void pong_wifi_net_start(const uint8_t mac[6]) {
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   publish_registry("en0");
+  { thread_t t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 }

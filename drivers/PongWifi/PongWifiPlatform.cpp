@@ -38,7 +38,8 @@ namespace {
 #include "../NativeUfs/SmmuTakeover.h"
 constexpr uint64_t Iova=0xa0000000;
 constexpr unsigned MsiAddressLo=0x820, MsiAddressHi=0x824, MsiEnable=0x828, MsiMask=0x82c, MsiStatus=0x830;
-constexpr unsigned PcieGlobalIntid=32+140, ParfMsi0=1u<<23;
+// SM8450/SM8475 PCIe0 DesignWare iMSI msi0 line is GIC SPI 141 (SPI 140 is the PARF global line).
+constexpr unsigned PcieMsi0Intid=32+141;
 constexpr size_t ArenaBytes=64*1024*1024, TableBytes=512*1024;
 struct Window {
  IOMemoryMap *map=nullptr; volatile uint8_t *v=nullptr; size_t n=0;
@@ -544,12 +545,9 @@ void waitWorker(unsigned ms) {
 void irq(void *) {
  unsigned pending=dbi.r(MsiStatus);
  if(pending){dbi.w(MsiStatus,pending);__atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELAXED);}
- // Only this port's MSI group is enabled in PARF. Drop the aggregator's
- // level before EOI; no unrelated PCIe status is acknowledged here.
- parf.w(0x228,ParfMsi0);
  static unsigned empty;
  empty=pending?0:empty+1;
- if(empty>=64){dbi.w(MsiEnable,0);parf.w(0x22c,parf.r(0x22c)&~ParfMsi0);}
+ if(empty>=100000){dbi.w(MsiEnable,0);}
  signalWorker();
 }
 void worker(void *,wait_result_t) {
@@ -563,11 +561,11 @@ void worker(void *,wait_result_t) {
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
  dbi.w(MsiEnable,0);dbi.w(MsiMask,~0u);dbi.w(MsiStatus,~0u);
  dbi.w(MsiAddressLo,unsigned(Iova+0x40));dbi.w(MsiAddressHi,unsigned((Iova+0x40)>>32));
- parf.w(0x22c,0);parf.w(0x228,ParfMsi0);
+ parf.w(0x22c,0);
  {uint32_t ctl=0;uint64_t route=0;
-  if(armcpu_spi_attach(PcieGlobalIntid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI140 MSI receiver attach failed");goto done;}}
- dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);parf.w(0x22c,ParfMsi0);
- log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI140");
+  if(armcpu_spi_attach(PcieMsi0Intid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI141 MSI receiver attach failed");goto done;}}
+ dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);
+ log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI141");
  blocks[0]={0,uint32_t(ArenaBytes),false};blockCount=1;
  {static const lx_platform platform={now,sleep,poll,log,halt,alloc,freeHeap,dmaAlloc,dmaFree,dmaMap,dmaSync,fwGet};
   static nw_board board;board={const_cast<uint8_t *>(bar.v),0x200000,0x1103,uint16_t(msiCap),800,cfgRead,cfgWrite,msiTarget,mapPhys};

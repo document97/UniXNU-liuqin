@@ -698,18 +698,6 @@
         "subtype": 10,
         "source": "Pong REC SPMI observer/regmap, audit-services68/rec-pmic-regulator-types.txt and rec-pmic-rails.txt; AON request observed in rec-aon-request.txt"
       }
-    },
-    {
-      "supply": "wlan-ant-switch",
-      "resource": "ldoe7",
-      "regulator": "pmr735a_l7",
-      "request": [
-        2800000,
-        2800000,
-        0,
-        0,
-        1
-      ]
     }
   ],
   "nv_mac_required": true,

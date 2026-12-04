@@ -31,6 +31,7 @@ volatile int32_t native_battery_stats[16];
 // it, so the definition has to live in a translation unit that is actually
 // linked. PongUsbDevice.h is included at the top of this file.
 volatile int32_t native_usb_stats[16];
+void pong_usb_panic_flush(unsigned max_ms) { PongUsb::panicFlush(max_ms); }
 void pong_power_start_optional(void) {
  pong_rpmh_init();
  // Register the transport classes independently of ADSP readiness. Actual
