@@ -383,16 +383,21 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
       } else return EINVAL;
       if(a.version!=1 || !a.ssid_length || a.ssid_length>32 || a.key_length>64 ||
           rq.req_len<keyOffset+a.key_length) {memset(&a,0,sizeof(a));return EINVAL;}
-      // The station implements open/WPA2-personal, not enterprise or SAE.
-      // Preserve native failure for unsupported authentication, not an open join.
-      if(a.auth_upper && a.auth_upper!=8) {memset(&a,0,sizeof(a));return EOPNOTSUPP;}
+      // The station implements open/WPA2-personal (including WPA2/WPA3 transitional when a PMK/passphrase is supplied),
+      // not enterprise 802.1X or pure SAE without a PSK/PMK.
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
-      const bool hasKey = a.key_length != 0 && a.key_length <= 64; char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
+      const bool hasKey = a.key_length != 0 && a.key_length <= 64;
+      const bool validKey = (a.key_cipher == 6 && a.key_length == 32) || (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63);
+      log(6, "wifi-net: join: ssid length %u, bssid given %d, auth lower %x upper %x, key length %u cipher %u",
+          a.ssid_length, hasBssid, a.auth_lower, a.auth_upper, a.key_length, a.key_cipher);
+      if (a.auth_upper && a.auth_upper != 8 && a.auth_upper != 0x10 && !(hasKey && validKey)) {
+        memset(&a, 0, sizeof(a)); return EOPNOTSUPP;
+      }
+      char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
       gAssocResult = kAssocFailed; gUserJoin = true;
-      log(6, "wifi-net: join: ssid length %u, bssid given %d, key length %u cipher %u", a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       if(!r)pong_wifi_wake();
@@ -444,7 +449,7 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
     gScanCursor++; fill_result(out.res, b);
-    if (gResultsShown < 3) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
+    if (gResultsShown < 3 || (b.signal_dbm >= -45 && gResultsShown < 10)) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res, kernel); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
@@ -805,6 +810,9 @@ extern "C" void pong_wifi_net_start(const uint8_t mac[6]) {
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   publish_registry("en0");
   { thread_t t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+  { unsigned freqs[128]; unsigned nf = nw_wifi_channel_list(freqs, 128); unsigned n2 = 0, n5 = 0, min5 = 0, max5 = 0;
+    for (unsigned i = 0; i < nf; ++i) { if (freqs[i] < 4900) n2++; else { n5++; if (!min5 || freqs[i] < min5) min5 = freqs[i]; if (freqs[i] > max5) max5 = freqs[i]; } }
+    log(6, "wifi-net: channels total=%u (2.4G=%u, 5G=%u %u..%u MHz)", nf, n2, n5, min5, max5); }
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 }
