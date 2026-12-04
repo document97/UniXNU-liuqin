@@ -114,8 +114,26 @@ static bool method_abi(Method method,const char *result,unsigned argc,const char
  * RunningBoard still constructs its own limits from the matching board plist.
  */
 static IMP poster_jetsam_original;
+static IMP jetsam_limit_original;
 static Class poster_jetsam_identity;
 static char poster_jetsam_source_key;
+static int jetsam_limit_hook(id self,SEL selector,id category,unsigned char *strength)
+{
+    int orig=((int(*)(id,SEL,id,unsigned char *))jetsam_limit_original)(self,selector,category,strength);
+    int boosted=orig;
+    if(orig>=24 && orig<640) {
+        boosted=orig+384;
+        if(boosted>768)boosted=768;
+    } else if(orig>0 && orig<24) {
+        boosted=orig+64;
+    }
+    if(boosted!=orig) {
+        static unsigned logged;
+        if(__atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<16)
+            fprintf(stderr,"Pong Jetsam18: limit %d -> %d MiB\n",orig,boosted);
+    }
+    return boosted;
+}
 static id poster_jetsam_source(id self)
 { return objc_getAssociatedObject(self,&poster_jetsam_source_key); }
 static unsigned char poster_jetsam_service_type(id self,SEL selector)
@@ -154,6 +172,29 @@ static id poster_jetsam_properties(id self,SEL selector,int pid,id identity,id b
 static void poster_jetsam_image(const struct mach_header *header,intptr_t slide)
 {
     (void)header;(void)slide;
+    if(!jetsam_limit_original) {
+        Class props=objc_lookUpClass("RBJetsamProperties");
+        SEL s_lim=sel_registerName("memoryLimitForCategory:strength:");
+        Method ml=props?class_getInstanceMethod(props,s_lim):NULL;
+        if(method_abi(ml,"i",2,"@^")) {
+            jetsam_limit_original=method_getImplementation(ml);
+            method_setImplementation(ml,(IMP)jetsam_limit_hook);
+            fprintf(stderr,"Pong Jetsam18: installed RBJetsamProperties memoryLimitForCategory:strength: boost\n");
+        } else if(props) {
+            static bool dumped;
+            if(!dumped) {
+                dumped=true;
+                unsigned mc=0;
+                Method *ms=class_copyMethodList(props,&mc);
+                fprintf(stderr,"Pong Jetsam18: RBJetsamProperties mismatch (ml=%p enc=%s) methods=%u\n",
+                    (void *)ml,ml?method_getTypeEncoding(ml):"nil",mc);
+                for(unsigned i=0;i<mc && i<16;i++)
+                    fprintf(stderr,"  RBJetsamProperties: %s (%s)\n",
+                        sel_getName(method_getName(ms[i])),method_getTypeEncoding(ms[i]));
+                free(ms);
+            }
+        }
+    }
     if(poster_jetsam_original)return;
     Class manager=objc_lookUpClass("RBJetsamPropertyManager");
     Class identity=objc_lookUpClass("RBSProcessIdentity");
