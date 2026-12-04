@@ -5,7 +5,7 @@ diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_conso
  	__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
  }
  
-+extern boolean_t panic_active(void);
++extern unsigned panic_active(void);
 +extern void pong_usb_panic_flush(unsigned max_ms);
 +static volatile uint32_t pong_ramoops_panic_claimed;
 +
@@ -15,7 +15,7 @@ diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_conso
  {
 -	if (!text || length <= 0 || !pong_ramoops_base ||
 -	    __atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
-+	const boolean_t in_panic = panic_active();
++	const int in_panic = (panic_active() != 0);
 +	if (!text || length <= 0 || !pong_ramoops_base) {
 +		return;
 +	}
@@ -32,10 +32,10 @@ diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_conso
  	pong_ramoops_size = new_size;
  	__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
 +	if (in_panic) {
-+		boolean_t flush = (length >= 64);
++		int flush = (length >= 64);
 +		for (int i = 0; !flush && i < length; i++) {
 +			if (text[i] == '\n') {
-+				flush = TRUE;
++				flush = 1;
 +			}
 +		}
 +		if (flush) {

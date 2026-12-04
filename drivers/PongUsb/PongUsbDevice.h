@@ -570,13 +570,15 @@ static void panicFlush(unsigned maxMs) {
    }
    if(count)core.w(DWC3_GEVNTCOUNT(0),count);
    if(disconnected)break;
+   const bool trbBusy=(dma.r(TxTrb+12)&DWC3_TRB_CTRL_HWO)!=0;
+   if(txActive && !trbBusy && step>=40){txActive=false;logCursor=txEnd;}
    uint32_t start=log.r(4),size=log.r(8);
    if(start>=capacity || size>capacity)break;
    if(!logReady){logCursor=(start+(size>65536?size-65536:0))%capacity;logReady=true;}
    uint32_t end=(start+size)%capacity;
    unsigned available=(end+capacity-logCursor)%capacity;
-   if(!available && !txActive)break;
-   if(!txActive && available) {
+   if(!available && !txActive && !trbBusy)break;
+   if(!txActive && !trbBusy && available) {
     unsigned length=available>1024?1024:available;
     if(length>=packet && !(length%packet))--length;
     auto source=(volatile uint8_t *)log.p+12;auto target=bytes(TxData);
