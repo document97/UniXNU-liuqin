@@ -72,6 +72,7 @@ static void pluginkit_directory(void);
 static void keyboard_touch_policy(void);
 static void keyboard_traits_policy(void);
 static void metal_iosurface_sync_policy(void);
+static void metal_gmem_image(const struct mach_header *,intptr_t);
 static void phone_selector_image(const struct mach_header *,intptr_t);
 static void phone_gestalt_image(const struct mach_header *,intptr_t);
 static void phone_repair_actual_bar(void *);
@@ -1222,6 +1223,7 @@ static bool boot_option(const char *key)
  */
 static void compositor_image(const struct mach_header *header,intptr_t slide)
 {
+    metal_gmem_image(header,slide);
     metal_iosurface_sync_policy();
     phone_gestalt_image(header,slide);
     phone_presentation();
@@ -1812,7 +1814,7 @@ static id poster_ci_context(id self,SEL selector,id device,id options)
 }
 static void poster_ci_image(const struct mach_header *header,intptr_t slide)
 {
-    (void)header;(void)slide;
+    metal_gmem_image(header,slide);
     metal_iosurface_sync_policy();
     if(poster_ci_original)return;
     Class cls=objc_lookUpClass("CIContext");
@@ -2426,6 +2428,7 @@ static void keyboard_native_image(const struct mach_header *header,intptr_t slid
 }
 static void keyboard_inputui_image(const struct mach_header *header,intptr_t slide)
 {
+    metal_gmem_image(header,slide);
     metal_iosurface_sync_policy();
     container_persona_policy();
     keyboard_touch_policy();
@@ -2461,12 +2464,99 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
  * Auto-disables once NBTexture implements -backingBuffer (fixed bridge). */
 typedef int32_t (*metal_sync_batch_fn)(const uint64_t *,uint32_t,uint32_t,uint64_t *);
 static bool metal_sync_installed;
+static bool metal_gmem_checked,metal_gmem_enabled,metal_gmem_patched;
+static bool metal_scanout_opt;
+static Class metal_buf_cls;
 static IMP metal_cb_commit_original,metal_cb_finish_original;
-static SEL metal_sel_surfaces,metal_sel_committed,metal_sel_failed,metal_sel_encfail,metal_sel_status,metal_sel_iosurface;
+static SEL metal_sel_surfaces,metal_sel_owners,metal_sel_committed,metal_sel_failed,metal_sel_encfail,metal_sel_status,metal_sel_iosurface;
+static SEL metal_sel_wrapped,metal_sel_set_wrapped,metal_sel_length,metal_sel_iskind;
 static void *(*metal_iosurf_base)(void *);
 static size_t (*metal_iosurf_size)(void *);
 static metal_sync_batch_fn metal_sync_batch_cached;
-static unsigned metal_sync_reported;
+static unsigned metal_sync_reported,metal_scanout_reported;
+static void *metal_scanout_seen[8];
+static unsigned metal_scanout_seen_n;
+
+/* Unlock Adreno 730's 2 MiB on-chip GMEM tile cache (TU_DEBUG=nocb) when
+ * pong_gmem=1 is passed in boot-args, patching PongAdrenoMetal's "sysmem,nocb"
+ * literal before openDevice() calls setenv("TU_DEBUG", ...). */
+static void metal_gmem_image(const struct mach_header *header,intptr_t slide)
+{
+    if(metal_gmem_patched || !header || header->magic!=MH_MAGIC_64)return;
+    if(!metal_gmem_checked) {
+        metal_gmem_checked=true;
+        metal_gmem_enabled=boot_option("pong_gmem=1");
+    }
+    if(!metal_gmem_enabled)return;
+    Dl_info info={0};
+    if(!dladdr(header,&info) || !info.dli_fname || !strstr(info.dli_fname,"PongAdrenoMetal"))return;
+    const struct mach_header_64 *h=(const struct mach_header_64 *)header;
+    const struct load_command *lc=(const struct load_command *)(h+1);
+    const char *end=(const char *)lc+h->sizeofcmds;
+    for(uint32_t i=0;i<h->ncmds;i++) {
+        if((const char *)lc+sizeof(*lc)>end || lc->cmdsize<sizeof(*lc) ||
+           lc->cmdsize>(size_t)(end-(const char *)lc))return;
+        if(lc->cmd==LC_SEGMENT_64 && lc->cmdsize>=sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg=(const struct segment_command_64 *)lc;
+            if(!strcmp(seg->segname,"__TEXT")) {
+                const struct section_64 *sect=(const struct section_64 *)(seg+1);
+                for(uint32_t s=0;s<seg->nsects;s++) {
+                    if(strcmp(sect[s].sectname,"__cstring")!=0 || sect[s].size<12)continue;
+                    const char *base=(const char *)((uintptr_t)sect[s].addr+(uintptr_t)slide);
+                    const size_t sz=(size_t)sect[s].size;
+                    for(size_t off=0;off+12<=sz;off++) {
+                        if((off==0 || base[off-1]=='\0') && memcmp(base+off,"sysmem,nocb",12)==0) {
+                            uintptr_t target=(uintptr_t)(base+off);
+                            vm_address_t page=(vm_address_t)(target&~(uintptr_t)(vm_page_size-1));
+                            vm_size_t span=((target+12)>(uintptr_t)(page+vm_page_size))?vm_page_size*2:vm_page_size;
+                            if(vm_protect(mach_task_self(),page,span,FALSE,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_COPY)==KERN_SUCCESS) {
+                                memcpy((void *)target,"nocb\0\0\0\0\0\0\0\0",12);
+                                (void)vm_protect(mach_task_self(),page,span,FALSE,VM_PROT_READ|VM_PROT_EXECUTE);
+                                metal_gmem_patched=true;
+                                fprintf(stderr,"Pong Metal18: unlocked Adreno GMEM (TU_DEBUG=sysmem,nocb -> nocb)\n");
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        lc=(const struct load_command *)((const char *)lc+lc->cmdsize);
+    }
+}
+
+static bool metal_scanout_seen_has(void *p)
+{
+    for(unsigned i=0;i<metal_scanout_seen_n;i++)if(metal_scanout_seen[i]==p)return true;
+    return false;
+}
+static void metal_scanout_seen_add(void *p)
+{
+    if(!p || metal_scanout_seen_has(p))return;
+    if(metal_scanout_seen_n<8)metal_scanout_seen[metal_scanout_seen_n++]=p;
+}
+static bool metal_scanout_find_pair(id cb,id *b0_out,id *b1_out,void **w0_out,void **w1_out)
+{
+    if(!metal_scanout_opt)return false;
+    id surfs=((id(*)(id,SEL))objc_msgSend)(cb,metal_sel_surfaces);
+    if(surfs && CFSetGetCount((CFSetRef)surfs)!=0)return false;
+    id owners=((id(*)(id,SEL))objc_msgSend)(cb,metal_sel_owners);
+    if(!owners || CFSetGetCount((CFSetRef)owners)!=2)return false;
+    const void *vals[2]={NULL,NULL};
+    CFSetGetValues((CFSetRef)owners,vals);
+    id b0=(id)vals[0],b1=(id)vals[1];
+    if(!b0 || !b1)return false;
+    if(!((BOOL(*)(id,SEL,Class))objc_msgSend)(b0,metal_sel_iskind,metal_buf_cls) ||
+       !((BOOL(*)(id,SEL,Class))objc_msgSend)(b1,metal_sel_iskind,metal_buf_cls))return false;
+    unsigned long l0=((unsigned long(*)(id,SEL))objc_msgSend)(b0,metal_sel_length);
+    unsigned long l1=((unsigned long(*)(id,SEL))objc_msgSend)(b1,metal_sel_length);
+    if(l0<16ul*1024ul*1024ul || l1<16ul*1024ul*1024ul)return false;
+    void *w0=((void *(*)(id,SEL))objc_msgSend)(b0,metal_sel_wrapped);
+    void *w1=((void *(*)(id,SEL))objc_msgSend)(b1,metal_sel_wrapped);
+    if(!w0 || !w1)return false;
+    *b0_out=b0;*b1_out=b1;*w0_out=w0;*w1_out=w1;
+    return true;
+}
 
 static metal_sync_batch_fn metal_sync_resolve_batch(void)
 {
@@ -2495,6 +2585,8 @@ static void metal_sync_surfaces(id cb,uint32_t phase)
     if(count<=0)return;
     metal_sync_batch_fn batch=metal_sync_resolve_batch();
     if(!batch)return;
+    uint64_t pg=(uint64_t)getpagesize();
+    if(pg<4096u || (pg&(pg-1u)))pg=4096u;
     const void *stack_vals[128];
     const void **vals=stack_vals;
     if(count>128) {
@@ -2511,8 +2603,8 @@ static void metal_sync_surfaces(id cb,uint32_t phase)
         if(!surf)continue;
         uint64_t base=(uint64_t)(uintptr_t)metal_iosurf_base(surf);
         size_t alloc=metal_iosurf_size(surf);
-        if(!base || !alloc || (base&4095u) || alloc>(size_t)(UINT64_MAX-4095u))continue;
-        uint64_t len=((uint64_t)alloc+4095u)&~UINT64_C(4095);
+        if(!base || !alloc || (base&4095u) || alloc>(size_t)(UINT64_MAX-pg))continue;
+        uint64_t len=((uint64_t)alloc+pg-1u)&~(pg-1u);
         bool dup=false;
         for(uint32_t j=0;j<n;j++) {
             if(words[2*j]==base && words[2*j+1]==len){dup=true;break;}
@@ -2542,14 +2634,42 @@ static void metal_sync_surfaces(id cb,uint32_t phase)
 
 static void metal_cb_commit_hook(id self,SEL selector)
 {
+    id b0=nil,b1=nil;void *w0=NULL,*w1=NULL;
     if(!((BOOL(*)(id,SEL))objc_msgSend)(self,metal_sel_committed) &&
-       !((id(*)(id,SEL))objc_msgSend)(self,metal_sel_encfail))
+       !((id(*)(id,SEL))objc_msgSend)(self,metal_sel_encfail)) {
+        if(metal_scanout_find_pair(self,&b0,&b1,&w0,&w1)) {
+            if(metal_scanout_seen_has(w0) && metal_scanout_seen_has(w1)) {
+                ((void(*)(id,SEL,void *))objc_msgSend)(b0,metal_sel_set_wrapped,NULL);
+                ((void(*)(id,SEL,void *))objc_msgSend)(b1,metal_sel_set_wrapped,NULL);
+                ((void(*)(id,SEL))metal_cb_commit_original)(self,selector);
+                ((void(*)(id,SEL,void *))objc_msgSend)(b0,metal_sel_set_wrapped,w0);
+                ((void(*)(id,SEL,void *))objc_msgSend)(b1,metal_sel_set_wrapped,w1);
+                if(__atomic_fetch_add(&metal_scanout_reported,1,__ATOMIC_RELAXED)==0)
+                    fprintf(stderr,"Pong Metal18: scanout_opaque zero-flush active (skipping 82 MiB/frame dc civac)\n");
+                return;
+            }
+            ((void(*)(id,SEL))metal_cb_commit_original)(self,selector);
+            metal_scanout_seen_add(w0);
+            metal_scanout_seen_add(w1);
+            return;
+        }
         metal_sync_surfaces(self,2);
+    }
     ((void(*)(id,SEL))metal_cb_commit_original)(self,selector);
 }
 
 static void metal_cb_finish_hook(id self,SEL selector)
 {
+    id b0=nil,b1=nil;void *w0=NULL,*w1=NULL;
+    if(metal_scanout_find_pair(self,&b0,&b1,&w0,&w1) &&
+       metal_scanout_seen_has(w0) && metal_scanout_seen_has(w1)) {
+        ((void(*)(id,SEL,void *))objc_msgSend)(b0,metal_sel_set_wrapped,NULL);
+        ((void(*)(id,SEL,void *))objc_msgSend)(b1,metal_sel_set_wrapped,NULL);
+        ((void(*)(id,SEL))metal_cb_finish_original)(self,selector);
+        ((void(*)(id,SEL,void *))objc_msgSend)(b0,metal_sel_set_wrapped,w0);
+        ((void(*)(id,SEL,void *))objc_msgSend)(b1,metal_sel_set_wrapped,w1);
+        return;
+    }
     if(!((BOOL(*)(id,SEL))objc_msgSend)(self,metal_sel_failed) &&
        ((unsigned long(*)(id,SEL))objc_msgSend)(self,metal_sel_status)==4ul)
         metal_sync_surfaces(self,1);
@@ -2594,17 +2714,39 @@ static void metal_iosurface_sync_policy(void)
     metal_sel_iosurface=s_iosurf;
     metal_iosurf_base=base_fn;
     metal_iosurf_size=size_fn;
+    if(strcmp(getprogname(),"backboardd")==0) {
+        Class buf=objc_lookUpClass("NBBuffer");
+        SEL s_owners=sel_registerName("resourceOwners");
+        SEL s_wrap=sel_registerName("wrapped");
+        SEL s_setwrap=sel_registerName("setWrapped:");
+        SEL s_len=sel_registerName("length");
+        SEL s_kind=sel_registerName("isKindOfClass:");
+        if(buf &&
+           method_abi(class_getInstanceMethod(cb,s_owners),"@",0,"") &&
+           method_abi(class_getInstanceMethod(buf,s_wrap),"^",0,"") &&
+           method_abi(class_getInstanceMethod(buf,s_setwrap),"v",1,"^") &&
+           method_abi(class_getInstanceMethod(buf,s_len),"Qq",0,"") &&
+           method_abi(class_getInstanceMethod(buf,s_kind),"Bc",1,"#")) {
+            metal_buf_cls=buf;
+            metal_sel_owners=s_owners;
+            metal_sel_wrapped=s_wrap;
+            metal_sel_set_wrapped=s_setwrap;
+            metal_sel_length=s_len;
+            metal_sel_iskind=s_kind;
+            metal_scanout_opt=true;
+        }
+    }
     metal_cb_commit_original=method_getImplementation(m_commit);
     metal_cb_finish_original=method_getImplementation(m_finish);
     method_setImplementation(m_commit,(IMP)metal_cb_commit_hook);
     method_setImplementation(m_finish,(IMP)metal_cb_finish_hook);
     metal_sync_installed=true;
-    fprintf(stderr,"Pong Metal18: installed NBCommandBuffer IOSurface sync shim\n");
+    fprintf(stderr,"Pong Metal18: installed NBCommandBuffer IOSurface sync shim (scanout_opt=%d)\n",(int)metal_scanout_opt);
 }
 
 static void keyboard_app_image(const struct mach_header *header,intptr_t slide)
 {
-    (void)header;(void)slide;
+    metal_gmem_image(header,slide);
     metal_iosurface_sync_policy();
     keyboard_touch_policy();
     keyboard_traits_policy();
