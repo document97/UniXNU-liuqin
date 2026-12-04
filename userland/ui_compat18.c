@@ -2467,15 +2467,58 @@ static bool metal_sync_installed;
 static bool metal_gmem_checked,metal_gmem_enabled,metal_gmem_patched;
 static bool metal_scanout_opt;
 static Class metal_buf_cls;
-static IMP metal_cb_commit_original,metal_cb_finish_original;
+static IMP metal_cb_commit_original,metal_cb_finish_original,metal_newtex_surf_original;
 static SEL metal_sel_surfaces,metal_sel_owners,metal_sel_committed,metal_sel_failed,metal_sel_encfail,metal_sel_status,metal_sel_iosurface;
-static SEL metal_sel_wrapped,metal_sel_set_wrapped,metal_sel_length,metal_sel_iskind;
+static SEL metal_sel_wrapped,metal_sel_set_wrapped,metal_sel_length,metal_sel_iskind,metal_sel_pf,metal_sel_usage;
 static void *(*metal_iosurf_base)(void *);
 static size_t (*metal_iosurf_size)(void *);
+static uint32_t (*metal_iosurf_id)(void *);
+static uint32_t (*metal_iosurf_fmt)(void *);
+static size_t (*metal_iosurf_planes)(void *);
+static size_t (*metal_iosurf_w)(void *);
+static size_t (*metal_iosurf_h)(void *);
+static size_t (*metal_iosurf_row)(void *);
+static size_t (*metal_iosurf_prow)(void *,size_t);
+static void *(*metal_iosurf_pbase)(void *,size_t);
 static metal_sync_batch_fn metal_sync_batch_cached;
-static unsigned metal_sync_reported,metal_scanout_reported;
+static unsigned metal_sync_reported,metal_scanout_reported,metal_surf_diag_logged;
+static uint32_t metal_surf_diag_seen[256];
+static unsigned metal_surf_diag_seen_n;
 static void *metal_scanout_seen[8];
 static unsigned metal_scanout_seen_n;
+
+static id metal_newtex_surf_hook(id self,SEL selector,id desc,void *surface,unsigned long plane)
+{
+    id tex=((id(*)(id,SEL,id,void *,unsigned long))metal_newtex_surf_original)(self,selector,desc,surface,plane);
+    if(!surface)return tex;
+    uint32_t sid=metal_iosurf_id?metal_iosurf_id(surface):0;
+    bool seen=false;
+    for(unsigned i=0;i<metal_surf_diag_seen_n;i++)if(metal_surf_diag_seen[i]==sid){seen=true;break;}
+    if(seen && tex)return tex;
+    uint32_t fmt=metal_iosurf_fmt?metal_iosurf_fmt(surface):0;
+    size_t planes=metal_iosurf_planes?metal_iosurf_planes(surface):0;
+    size_t w=metal_iosurf_w?metal_iosurf_w(surface):0;
+    size_t h=metal_iosurf_h?metal_iosurf_h(surface):0;
+    if(!tex || planes>0 || fmt!=0x42475241u || (w>=256 && h>=256)) {
+        if(!seen && metal_surf_diag_seen_n<256)metal_surf_diag_seen[metal_surf_diag_seen_n++]=sid;
+        if(__atomic_fetch_add(&metal_surf_diag_logged,1,__ATOMIC_RELAXED)<200) {
+            size_t row=(planes && metal_iosurf_prow)?metal_iosurf_prow(surface,(size_t)plane):(metal_iosurf_row?metal_iosurf_row(surface):0);
+            size_t alloc=metal_iosurf_size?metal_iosurf_size(surface):0;
+            unsigned long mtl_pf=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_pf):0;
+            unsigned long mtl_use=desc?((unsigned long(*)(id,SEL))objc_msgSend)(desc,metal_sel_usage):0;
+            void *base=metal_iosurf_base?metal_iosurf_base(surface):NULL;
+            void *pbase=(planes && metal_iosurf_pbase)?metal_iosurf_pbase(surface,(size_t)plane):base;
+            size_t off=(base && pbase && (uintptr_t)pbase>=(uintptr_t)base)?(size_t)((uintptr_t)pbase-(uintptr_t)base):0;
+            const uint32_t *px=(const uint32_t *)base;
+            uint32_t p0=(px && alloc>=16)?px[0]:0,p1=(px && alloc>=16)?px[alloc/8]:0;
+            char f0=(char)((fmt>>24)&0xff),f1=(char)((fmt>>16)&0xff),f2=(char)((fmt>>8)&0xff),f3=(char)(fmt&0xff);
+            if(f0<32||f0>126)f0='?';if(f1<32||f1>126)f1='?';if(f2<32||f2>126)f2='?';if(f3<32||f3>126)f3='?';
+            fprintf(stderr,"Pong SurfDiag: id=%u %zux%zu fmt=%c%c%c%c(%08x) pl=%lu/%zu off=%zu row=%zu alloc=%zu mtlPf=%lu use=0x%lx ok=%d px=%08x/%08x\n",
+                sid,w,h,f0,f1,f2,f3,fmt,plane,planes,off,row,alloc,mtl_pf,mtl_use,tex!=nil,p0,p1);
+        }
+    }
+    return tex;
+}
 
 /* Unlock Adreno 730's 2 MiB on-chip GMEM tile cache (TU_DEBUG=nocb) when
  * pong_gmem=1 is passed in boot-args, patching PongAdrenoMetal's "sysmem,nocb"
@@ -2734,6 +2777,26 @@ static void metal_iosurface_sync_policy(void)
             metal_sel_length=s_len;
             metal_sel_iskind=s_kind;
             metal_scanout_opt=true;
+        }
+        Class dev=objc_lookUpClass("NativeBridgeMetalDevice");
+        const char *dev_name="NativeBridgeMetalDevice";
+        if(!dev){dev=objc_lookUpClass("NBDeviceMethods");dev_name="NBDeviceMethods";}
+        SEL s_newtex=sel_registerName("newTextureWithDescriptor:iosurface:plane:");
+        Method mt=dev?class_getInstanceMethod(dev,s_newtex):NULL;
+        if(method_abi(mt,"@",3,"@^Q") && !metal_newtex_surf_original) {
+            metal_iosurf_id=(uint32_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetID");
+            metal_iosurf_fmt=(uint32_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetPixelFormat");
+            metal_iosurf_planes=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetPlaneCount");
+            metal_iosurf_w=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetWidth");
+            metal_iosurf_h=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetHeight");
+            metal_iosurf_row=(size_t(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetBytesPerRow");
+            metal_iosurf_prow=(size_t(*)(void *,size_t))dlsym(RTLD_DEFAULT,"IOSurfaceGetBytesPerRowOfPlane");
+            metal_iosurf_pbase=(void *(*)(void *,size_t))dlsym(RTLD_DEFAULT,"IOSurfaceGetBaseAddressOfPlane");
+            metal_sel_pf=sel_registerName("pixelFormat");
+            metal_sel_usage=sel_registerName("usage");
+            metal_newtex_surf_original=method_getImplementation(mt);
+            method_setImplementation(mt,(IMP)metal_newtex_surf_hook);
+            fprintf(stderr,"Pong SurfDiag: installed backboardd IOSurface probe on %s\n",dev_name);
         }
     }
     metal_cb_commit_original=method_getImplementation(m_commit);

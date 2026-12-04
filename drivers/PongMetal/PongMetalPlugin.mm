@@ -157,7 +157,7 @@ static id openDevice(unsigned port)
       if(strstr(args,"pong_gpu_trace=1")){setenv("SHENG_GPU_TRACE","1",1);setenv("SHENG_DIAG","1",1);}
       if(strstr(args,"pong_gpu_pixels=1"))setenv("SHENG_GPU_PIXELS","1",1);
      }}
-    setenv("TU_DEBUG","nocb",1);
+    setenv("TU_DEBUG","sysmem,nocb",1);
     // Pong implements NativeAdreno directly, not Sheng's AGX selector tunnel.
     setenv("TU_DARWIN_SERVICE","NativeAdrenoGpuPublished",1);
     setenv("TU_DARWIN_OPEN_TYPE","0x4147",1);
