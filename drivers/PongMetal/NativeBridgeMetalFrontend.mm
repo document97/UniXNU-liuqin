@@ -436,6 +436,7 @@ struct NBLayoutWatermark {uint64_t words[2];};
 - (IOSurfaceRef)iosurface {return _surface;}
 - (NSUInteger)iosurfacePlane {return 0;}
 - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+- (NBBuffer *)backingBuffer {return _buffer;}
 - (NSUInteger)bufferOffset {return _offset;}
 - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
 - (id<MTLTexture>)parentTexture {return _parent;}
@@ -548,7 +549,7 @@ static bool syncActiveImports(NSMutableSet *surfaces,NSMutableSet *owners,uint32
    ranges.emplace_back((uintptr_t)buffer.wrapped,(uint64_t(buffer.length)+4095)&~uint64_t(4095));
  };
  auto addTexture=[&](NBTexture *texture) {
-  for(unsigned depth=0;texture && depth<64;texture=texture.parent,++depth)addBuffer(texture.buffer);
+  for(unsigned depth=0;texture && depth<64;texture=texture.parent,++depth)addBuffer([texture backingBuffer]);
  };
  for(id o in owners) {
   if([o isKindOfClass:[NBBuffer class]])addBuffer(o);

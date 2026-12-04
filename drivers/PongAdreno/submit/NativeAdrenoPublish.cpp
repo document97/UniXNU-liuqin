@@ -142,18 +142,22 @@ struct Published {
 } g;
 static NativeAdrenoClientWindow clientWindow(unsigned slot,const char *name)
 {
-    if(slot==0)return {0x20000000ull,0x50000000ull};
-    if(slot==1)return {0x70000000ull,0x20000000ull};
+    // On SM8475 (gen7_4_0, gmem_base=0), kernel GPU buffers occupy 0x100000..0x303000.
+    // Reclaiming 0x04000000..0x20000000 (+448 MiB) and sizing backboardd/SpringBoard
+    // to 1024 MiB / 384 MiB expands the dynamic app/poster pool to 2624 MiB (+832 MiB)
+    // so 2.8K posters, MobileSafari, WebKit.GPU, and camera do not hit 0xe00002db.
+    if(slot==0)return {0x04000000ull,0x40000000ull};
+    if(slot==1)return {0x44000000ull,0x18000000ull};
     bool poster=false;
     for(unsigned at=0;at<20 && name[at];++at)
         if(!strncmp(name+at,"Poster",6) || !strncmp(name+at,"Wallpaper",9)) {poster=true;break;}
-    // MercuryPoster hit real device-VA OOM with128MiB while importing its
-    // FP16 targets. Prefer384MiB for posters,256MiB for input/preferences,
-    //128MiB otherwise. Search actual holes; never relocate a live mapping.
-    uint64_t preferred=poster?0x18000000ull:
-        (!strcmp(name,"InputUI") || !strcmp(name,"Preferences"))?0x10000000ull:0x08000000ull;
+    const bool largeApp=!strcmp(name,"InputUI") || !strcmp(name,"Preferences") ||
+        !strcmp(name,"MobileSafari") || !strncmp(name,"com.apple.WebKit.",17);
+    // Prefer 384 MiB for posters, 256 MiB for Safari/WebKit.GPU/InputUI/Preferences,
+    // 128 MiB otherwise. Search actual holes; never relocate a live mapping.
+    uint64_t preferred=poster?0x18000000ull:(largeApp?0x10000000ull:0x08000000ull);
     for(uint64_t amount=preferred;amount>=0x04000000ull;amount-=0x04000000ull) {
-        uint64_t start=0x90000000ull;
+        uint64_t start=0x5c000000ull;
         for(unsigned pass=0;pass<=NativeAdrenoMaxClients && start+amount<=0x100000000ull;++pass) {
             uint64_t next=start;
             for(unsigned i=2;i<NativeAdrenoMaxClients;++i)if(g.slots[i]) {

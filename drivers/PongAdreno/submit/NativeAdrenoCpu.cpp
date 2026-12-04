@@ -87,7 +87,7 @@ static IOReturn maintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheO
         bytes>UINTPTR_MAX-(uintptr_t)mapping || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
         return kIOReturnBadArgument;
     uintptr_t address=(uintptr_t)mapping,end=address+bytes;
-    constexpr size_t batch_bytes=16*4096;
+    constexpr size_t batch_bytes=8*4096;
     while(address<end) {
         const size_t remaining=end-address;
         const uintptr_t batch_end=address+(remaining<batch_bytes?remaining:batch_bytes);
@@ -118,15 +118,16 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
     if(!physical || !bytes || ((physical|bytes)&4095) || physical>UINT64_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
         return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
-    /* One barrier pair per run of up to 64 pages instead of per page (an imported 3048x2032 surface is 5952 pages): preemption stays off
-     * for a bounded run, and the closing DSB on the issuing core completes every operation of that run. */
+    /* One barrier pair per run of up to 8 pages (32 KiB) so preemption stays
+     * well below Darwin24's 6.25 ms preemption-disable watchdog even under
+     * concurrent 2.8K display/Wi-Fi/touch DRAM contention. */
     for(size_t offset=0;offset<bytes;) {
         disable_preemption();
         uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
         const size_t line=(size_t)4<<((ctr>>16)&15);
         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
         __asm__ volatile("dsb sy":::"memory");
-        for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
+        for(unsigned run=0;run<8 && offset<bytes;++run,offset+=4096) {
             /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
              * uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it (int-080: illegal PA
              * 0xb8000000). */
@@ -163,13 +164,13 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
     uint64_t batches=0;
     while(position<end) {
         // A fragmented IOSurface may have thousands of one-page spans.
-        // Keep the same cache operations, but complete a bounded 64-page
-        // batch across span boundaries, rather than one DSB pair per span.
+        // Keep the same cache operations in a bounded 8-page (32 KiB) batch
+        // so preemption-disable latency stays well below the 6.25 ms watchdog.
         disable_preemption();uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
         const size_t line=(size_t)4<<((ctr>>16)&15);
         if(line>4096){enable_preemption();return kIOReturnUnsupported;}
         __asm__ volatile("dsb sy":::"memory");
-        for(unsigned pages=0;pages<64 && position<end;++pages,position+=4096) {
+        for(unsigned pages=0;pages<8 && position<end;++pages,position+=4096) {
             while(at<count && position>=spans[at].offset+spans[at].bytes)++at;
             const uint64_t physical=spans[at].physical+position-spans[at].offset;
             // Preserve the existing device-memory exception: phystokv

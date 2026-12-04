@@ -39,7 +39,7 @@ bool PongAdrenoConfigureService(IOService *service)
     if(enabled)service->setProperty("NativeSandboxGrantProcess",
         "backboardd,SpringBoard,CollectionsPoster,WidgetRenderer_Default,PosterBoard,Weather,WeatherPoster,GradientPosterExtension"
 #if PONG_GUEST_22H374
-        ",Preferences,LegacyPoster,MercuryPosterExtension,Unity2025Poster,PridePosterExtension"
+        ",Preferences,LegacyPoster,MercuryPosterExtension,Unity2025Poster,PridePosterExtension,AegirPoster,MobileSafari,Spotlight,com.apple.WebKit.GPU"
 #endif
     );
     return true;

@@ -292,7 +292,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         IOLog("[gpu cache] submits=%u completed=%u distrust=%u dirty=%u stale=%u reset=%u reassert_us=%llu maintain_us=%llu MiB=%llu\n",
             stats_.submissions,stats_.completed,native_adreno_wc_distrusted,native_adreno_wc_audit[2],native_adreno_wc_audit[3],native_adreno_wc_audit[5],
             (unsigned long long)(reassert_ns/1000),(unsigned long long)(cache_ns/1000),(unsigned long long)(native_adreno_cache_stats[1]>>20));
-        IOLog("[gpu cache batches] calls=%llu batches=%llu pages=%llu max_pages=64\n",
+        IOLog("[gpu cache batches] calls=%llu batches=%llu pages=%llu max_pages=8\n",
             (unsigned long long)native_adreno_cache_batches[0],(unsigned long long)native_adreno_cache_batches[1],
             (unsigned long long)native_adreno_cache_batches[2]);
         IOLog("[gpu acquire] handoffs=%u duplicate-retirements-skipped=%u\n",native_adreno_acquire_batches[0],native_adreno_acquire_batches[1]);

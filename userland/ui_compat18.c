@@ -71,6 +71,7 @@ static void installd_directory(void);
 static void pluginkit_directory(void);
 static void keyboard_touch_policy(void);
 static void keyboard_traits_policy(void);
+static void metal_iosurface_sync_policy(void);
 static void phone_selector_image(const struct mach_header *,intptr_t);
 static void phone_gestalt_image(const struct mach_header *,intptr_t);
 static void phone_repair_actual_bar(void *);
@@ -1180,6 +1181,7 @@ static bool boot_option(const char *key)
  */
 static void compositor_image(const struct mach_header *header,intptr_t slide)
 {
+    metal_iosurface_sync_policy();
     phone_gestalt_image(header,slide);
     phone_presentation();
     phone_selector_image(header,slide);
@@ -1769,7 +1771,9 @@ static id poster_ci_context(id self,SEL selector,id device,id options)
 }
 static void poster_ci_image(const struct mach_header *header,intptr_t slide)
 {
-    (void)header;(void)slide;if(poster_ci_original)return;
+    (void)header;(void)slide;
+    metal_iosurface_sync_policy();
+    if(poster_ci_original)return;
     Class cls=objc_lookUpClass("CIContext");
     Method method=cls?class_getClassMethod(cls,sel_registerName("contextWithMTLDevice:options:")):NULL;
     Method cpu=cls?class_getClassMethod(cls,sel_registerName("contextWithOptions:")):NULL;
@@ -2568,6 +2572,7 @@ static void keyboard_native_image(const struct mach_header *header,intptr_t slid
 }
 static void keyboard_inputui_image(const struct mach_header *header,intptr_t slide)
 {
+    metal_iosurface_sync_policy();
     container_persona_policy();
     keyboard_touch_policy();
     keyboard_traits_policy();
@@ -2611,9 +2616,159 @@ static void keyboard_inputui_image(const struct mach_header *header,intptr_t sli
     }
 }
 
+/* NativeBridgeMetalFrontend's NBTexture -buffer returns nil for IOSurface
+ * textures (per Metal spec), which caused syncActiveImports() in existing
+ * SystemOS PongMetalBridge.dylib to skip tu_darwin_sync_host_batch for all
+ * IOSurface BOs. Those BOs never set useExplicitSync(true), forcing the
+ * kernel to brute-force dc civac every held IOSurface BO on every submit.
+ * Auto-disables once NBTexture implements -backingBuffer (fixed bridge). */
+typedef int32_t (*metal_sync_batch_fn)(const uint64_t *,uint32_t,uint32_t,uint64_t *);
+static bool metal_sync_installed;
+static IMP metal_cb_commit_original,metal_cb_finish_original;
+static SEL metal_sel_surfaces,metal_sel_committed,metal_sel_failed,metal_sel_encfail,metal_sel_status,metal_sel_iosurface;
+static void *(*metal_iosurf_base)(void *);
+static size_t (*metal_iosurf_size)(void *);
+static metal_sync_batch_fn metal_sync_batch_cached;
+static unsigned metal_sync_reported;
+
+static metal_sync_batch_fn metal_sync_resolve_batch(void)
+{
+    metal_sync_batch_fn fn=__atomic_load_n(&metal_sync_batch_cached,__ATOMIC_ACQUIRE);
+    if(fn)return fn;
+    fn=(metal_sync_batch_fn)dlsym(RTLD_DEFAULT,"tu_darwin_sync_host_batch");
+    if(!fn) {
+        for(uint32_t i=0,n=_dyld_image_count();i<n && !fn;i++) {
+            const char *path=_dyld_get_image_name(i);
+            if(!path || !strstr(path,"libvulkan_freedreno.dylib"))continue;
+            void *h=dlopen(path,RTLD_NOW|RTLD_NOLOAD);
+            if(!h)continue;
+            fn=(metal_sync_batch_fn)dlsym(h,"tu_darwin_sync_host_batch");
+            dlclose(h);
+        }
+    }
+    if(fn)__atomic_store_n(&metal_sync_batch_cached,fn,__ATOMIC_RELEASE);
+    return fn;
+}
+
+static void metal_sync_surfaces(id cb,uint32_t phase)
+{
+    id surfs=((id(*)(id,SEL))objc_msgSend)(cb,metal_sel_surfaces);
+    if(!surfs)return;
+    CFIndex count=CFSetGetCount((CFSetRef)surfs);
+    if(count<=0)return;
+    metal_sync_batch_fn batch=metal_sync_resolve_batch();
+    if(!batch)return;
+    const void *stack_vals[128];
+    const void **vals=stack_vals;
+    if(count>128) {
+        vals=(const void **)malloc((size_t)count*sizeof(*vals));
+        if(!vals)return;
+    }
+    CFSetGetValues((CFSetRef)surfs,vals);
+    uint64_t words[128];
+    uint32_t n=0;
+    for(CFIndex i=0;i<count;i++) {
+        id tex=(id)vals[i];
+        if(!tex)continue;
+        void *surf=((void *(*)(id,SEL))objc_msgSend)(tex,metal_sel_iosurface);
+        if(!surf)continue;
+        uint64_t base=(uint64_t)(uintptr_t)metal_iosurf_base(surf);
+        size_t alloc=metal_iosurf_size(surf);
+        if(!base || !alloc || (base&4095u) || alloc>(size_t)(UINT64_MAX-4095u))continue;
+        uint64_t len=((uint64_t)alloc+4095u)&~UINT64_C(4095);
+        bool dup=false;
+        for(uint32_t j=0;j<n;j++) {
+            if(words[2*j]==base && words[2*j+1]==len){dup=true;break;}
+        }
+        if(dup)continue;
+        words[2*n]=base;
+        words[2*n+1]=len;
+        n++;
+        if(n==64) {
+            uint64_t covered=0;
+            int32_t rc=batch(words,n,phase,&covered);
+            if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0)
+                fprintf(stderr,"Pong Metal18: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
+                    phase,n,(unsigned long long)covered);
+            n=0;
+        }
+    }
+    if(n>0) {
+        uint64_t covered=0;
+        int32_t rc=batch(words,n,phase,&covered);
+        if(rc==0 && covered && __atomic_fetch_add(&metal_sync_reported,1,__ATOMIC_RELAXED)==0)
+            fprintf(stderr,"Pong Metal18: IOSurface explicit sync active (phase=%u count=%u covered=0x%llx)\n",
+                phase,n,(unsigned long long)covered);
+    }
+    if(vals!=stack_vals)free(vals);
+}
+
+static void metal_cb_commit_hook(id self,SEL selector)
+{
+    if(!((BOOL(*)(id,SEL))objc_msgSend)(self,metal_sel_committed) &&
+       !((id(*)(id,SEL))objc_msgSend)(self,metal_sel_encfail))
+        metal_sync_surfaces(self,2);
+    ((void(*)(id,SEL))metal_cb_commit_original)(self,selector);
+}
+
+static void metal_cb_finish_hook(id self,SEL selector)
+{
+    if(!((BOOL(*)(id,SEL))objc_msgSend)(self,metal_sel_failed) &&
+       ((unsigned long(*)(id,SEL))objc_msgSend)(self,metal_sel_status)==4ul)
+        metal_sync_surfaces(self,1);
+    ((void(*)(id,SEL))metal_cb_finish_original)(self,selector);
+}
+
+static void metal_iosurface_sync_policy(void)
+{
+    if(metal_sync_installed)return;
+    Class cb=objc_lookUpClass("NBCommandBuffer");
+    Class tex=objc_lookUpClass("NBTexture");
+    if(!cb || !tex)return;
+    if(class_getInstanceMethod(tex,sel_registerName("backingBuffer"))) {
+        metal_sync_installed=true;
+        return;
+    }
+    SEL s_commit=sel_registerName("commit");
+    SEL s_finish=sel_registerName("finish");
+    SEL s_surfaces=sel_registerName("surfaces");
+    SEL s_committed=sel_registerName("committed");
+    SEL s_failed=sel_registerName("failedLocally");
+    SEL s_encfail=sel_registerName("encodeFailure");
+    SEL s_status=sel_registerName("status");
+    SEL s_iosurf=sel_registerName("iosurface");
+    Method m_commit=class_getInstanceMethod(cb,s_commit);
+    Method m_finish=class_getInstanceMethod(cb,s_finish);
+    if(!method_abi(m_commit,"v",0,"") || !method_abi(m_finish,"v",0,"") ||
+       !method_abi(class_getInstanceMethod(cb,s_surfaces),"@",0,"") ||
+       !method_abi(class_getInstanceMethod(cb,s_committed),"Bc",0,"") ||
+       !method_abi(class_getInstanceMethod(cb,s_failed),"Bc",0,"") ||
+       !method_abi(class_getInstanceMethod(cb,s_encfail),"@",0,"") ||
+       !method_abi(class_getInstanceMethod(cb,s_status),"Qq",0,"") ||
+       !method_abi(class_getInstanceMethod(tex,s_iosurf),"^",0,""))return;
+    void *(*base_fn)(void *)=(void *(*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetBaseAddress");
+    size_t (*size_fn)(void *)=(size_t (*)(void *))dlsym(RTLD_DEFAULT,"IOSurfaceGetAllocSize");
+    if(!base_fn || !size_fn)return;
+    metal_sel_surfaces=s_surfaces;
+    metal_sel_committed=s_committed;
+    metal_sel_failed=s_failed;
+    metal_sel_encfail=s_encfail;
+    metal_sel_status=s_status;
+    metal_sel_iosurface=s_iosurf;
+    metal_iosurf_base=base_fn;
+    metal_iosurf_size=size_fn;
+    metal_cb_commit_original=method_getImplementation(m_commit);
+    metal_cb_finish_original=method_getImplementation(m_finish);
+    method_setImplementation(m_commit,(IMP)metal_cb_commit_hook);
+    method_setImplementation(m_finish,(IMP)metal_cb_finish_hook);
+    metal_sync_installed=true;
+    fprintf(stderr,"Pong Metal18: installed NBCommandBuffer IOSurface sync shim\n");
+}
+
 static void keyboard_app_image(const struct mach_header *header,intptr_t slide)
 {
     (void)header;(void)slide;
+    metal_iosurface_sync_policy();
     keyboard_touch_policy();
     keyboard_traits_policy();
 }

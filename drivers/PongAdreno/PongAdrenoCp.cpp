@@ -462,7 +462,7 @@ IOReturn PongAdrenoCpStart(PongGpuGmuDevice *gmu)
     native_adreno_gpu_ticks=[]()->uint64_t{uint64_t value=0;if(gpu && !gpu->poisoned)(void)gpu->timer.read(&value);return value;};
     gpu->started=true;native_adreno_wc_enabled=1;
     gpu->backend={&gpu->vm,&gpu->submit,&gpu->ring,&gpu->timer,&gpu->status,{nullptr,now,idle},
-        {PongAdrenoChipId,PongAdrenoGmemBytes,0,0x1fffffffff000ULL,0x20000000,0xA0000000,
+        {PongAdrenoChipId,PongAdrenoGmemBytes,0,0x1fffffffff000ULL,0x04000000,0xFC000000,
          PongAdrenoHighestBankBit,6,1,4,NativeAdrenoDeviceClientIova,0},gpu->output_bits,client_healthy};
     note("CP ready; authenticated nonsecure fence",0,fence,ticks);
     return PongAdrenoPublishClient(&gpu->backend)?kIOReturnSuccess:kIOReturnNoResources;
