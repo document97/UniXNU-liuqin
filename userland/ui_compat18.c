@@ -2466,6 +2466,7 @@ typedef int32_t (*metal_sync_batch_fn)(const uint64_t *,uint32_t,uint32_t,uint64
 static bool metal_sync_installed;
 static bool metal_gmem_checked,metal_gmem_enabled,metal_gmem_patched;
 static bool metal_scanout_opt;
+static bool metal_surf_diag_enabled;
 static bool metal_is_webkit_gpu;
 static Class metal_buf_cls;
 static IMP metal_cb_commit_original,metal_cb_finish_original,metal_newtex_surf_original;
@@ -2580,6 +2581,7 @@ static id metal_newtex_surf_hook(id self,SEL selector,id desc,void *surface,unsi
         }
         return tex;
     }
+    if(!metal_surf_diag_enabled)return tex;
     bool safari_tile=(w==1024 || h==1024 || w==776 || w==976 || h==684);
     if(!safari_tile)return tex;
     bool seen=false;
@@ -2851,7 +2853,8 @@ static void metal_iosurface_sync_policy(void)
     bool is_bb=prog && strcmp(prog,"backboardd")==0;
     bool is_wkgpu=prog && strcmp(prog,"com.apple.WebKit.GPU")==0;
     metal_is_webkit_gpu=is_wkgpu;
-    if(is_bb) {
+    metal_surf_diag_enabled=boot_option("pong_surf_diag=1");
+    if(is_bb && boot_option("pong_scanout_opt=1")) {
         Class buf=objc_lookUpClass("NBBuffer");
         SEL s_owners=sel_registerName("resourceOwners");
         SEL s_wrap=sel_registerName("wrapped");

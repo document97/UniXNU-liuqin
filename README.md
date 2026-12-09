@@ -6,28 +6,32 @@
 
 配套固件仓库：[uefi-liuqin](https://github.com/document97/uefi-liuqin)（`liuqin` 分支，含 `Platforms/Xiaomi/liuqinPkg`）。
 
-> **当前真机状态**：已在小米平板 6 Pro 实机上通过纯内存 `fastboot boot` 启动至 **原生 2.8K（`1800×2880` / `900×1440 @ 2x`）iPadOS 18.7.10 桌面**，Adreno 730 GPU 硬件加速、NT36532 触控、KTZ8866 背光、2.8K 原生软键盘、ADSP 电池、USB-CDC 调试串口与 QCA6490 Wi-Fi 联网均已跑通。
+> **当前真机状态（2026-12 交接基线）**：已在小米平板 6 Pro 实机上通过纯内存 `fastboot boot` 启动至 **原生 2.8K（`1800×2880` / `900×1440 @ 2x`）iPadOS 18.7.10 桌面**，Adreno 730 GPU 硬件加速、NT36532 触控、KTZ8866 背光、2.8K 原生软键盘、ADSP 电池、USB-CDC 调试串口与 QCA6490 Wi-Fi 联网均已跑通。
+>
+> **接手开发者请优先阅读**：[docs/HANDOFF-2026-12.zh.md](docs/HANDOFF-2026-12.zh.md)（完整记录了已验证基线、GPU/Metal 缓存与 VA 优化、待修问题根因线索及快速 CI 迭代方式）。
 
 ## 真机功能状态
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | UEFI & DarwinBoot | ✅ 已实机验证 | `uefi-liuqin`（`liuqinPkg`，SimpleFb GOP `1800×2880`，FD `0xA7100000`），Android boot v4 + `PONGFAT1` |
-| XNU Darwin 24 & 8 核 SMP | ✅ 已实机验证 | 8 核正常启动（GICv3、CNTV、SMP `cntvoff` 同步） |
+| XNU Darwin 24 & 8 核 SMP | ✅ 已实机验证 | 8 核正常启动（GICv3、CNTV、SMP `cntvoff` 同步）；已关闭 dev 关中断/抢占看门狗误报 |
 | UFS & APFS 根卷 | ✅ 已实机验证 | `userdata`（105.795 GiB）挂载 `OS` / `SystemOS` / `Data` 卷 |
-| 显示与 GPU（Adreno 730） | ✅ 已实机验证 | `NativeAdreno` + `MiniIOMobileFramebuffer` 原生 `1800×2880 @ 2x` 硬件渲染（使用 liuqin 原厂签名 ZAP） |
+| 显示与 GPU（Adreno 730） | 🟡 实机可用（渲染/帧率待继续优化） | `NativeAdreno` + `MiniIOMobileFramebuffer` 原生 `1800×2880 @ 2x` 硬件渲染（liuqin 原厂 ZAP）；已完成 `max_pages=8`、GPU VA 扩容、IOSurface 显式同步（刷缓存降 5×）与 `surfaceBuffer` OOM 重试；Safari 瓦片异常与实验性无节拍提帧白屏待进一步定位（见交接文档） |
 | 触控（NT36532 SPI） | ✅ 已实机验证 | `drivers/LiuqinTouch/liuqin_nvt.c`（QUP0 SE4 `spi@990000`，IRQ `gpio21`，CSOT 固件内嵌） |
 | 背光（KTZ8866 I2C） | ✅ 已实机验证 | `drivers/PongPower/LiuqinBacklight.cpp`（QUP0 SE1 `i2c@984000` `0x11`，支持亮度滑块调节） |
-| 2.8K 原生软键盘 | ✅ 已实机验证 | `userland/ui_compat18.c`（修复 `TextInputUI` 815pt 阈值、iPad `0x17→0x19` 键盘样式与 `900×310` 等比高度） |
+| 2.8K 原生软键盘 | ✅ 已实机验证 | `userland/ui_compat18.c`（全局生效，修复 `TextInputUI` 815pt 阈值、iPad `0x17→0x19` 键盘样式与 `900×310` 等比高度） |
 | 电池与实体按键 | ✅ 已实机验证 | ADSP PAS1（`0x9fd00000`）+ PMIC GLINK 电量/充电状态；电源键与音量键正常 |
 | USB-CDC 串口与 Panic 诊断 | ✅ 已实机验证 | DWC3 USB-CDC 实时内核串口 + `0xA7000000` 2 MiB ramoops + panic 同步刷出（`pong_usb_panic_flush`） |
-| Wi-Fi（QCA6490 / `ath11k`） | 🟡 实机联网中（优化中） | 已可扫描、WPA2-PSK 关联、DHCPv4 与联网（已移除 liuqin 不存在的 `ldoe7`、连续 16 万+ 包 0 panic）；正在优化轮询吞吐、DesignWare MSI（SPI 141）与长时断线重连 |
+| Wi-Fi（QCA6490 / `ath11k`） | ✅ 实机可用（持续优化） | 已可扫描、WPA2-PSK 关联、DHCPv4 与百 MB 级联网（移除 `ldoe7`/`smpe3`、O(1) DMA slab、BPF ARP tap）；偶发 WPA 握手超时可开关 Wi-Fi 恢复，SPI 141 MSI 与吞吐仍可继续打磨 |
 | 音频（4× CS35L41） | ⬜ 未适配 | 当前 `pong_audio=0`，需替换 pong 的 TFA9873 编解码层 |
 | 蓝牙（QCA6490 BT） | ⬜ 未适配 | 原厂固件已提取，驱动尚未接入 |
 
-### 已知问题
-- **Wi-Fi 性能与稳定性**：吞吐上限（已移除 worker 忙循环 1 ms 休眠）与 PCIe0 MSI 中断/重连稳定性仍在持续实机验证优化中；仅支持 Open 与 WPA2-Personal（不含 802.1X 企业网与纯 WPA3-SAE）。
-- **Spotlight GPU 异常**：部分 Spotlight 渲染调用仍可能触发 `0xe00002c2`，不影响日常桌面与 Safari 使用。
+### 已知问题（详见 [docs/HANDOFF-2026-12.zh.md](docs/HANDOFF-2026-12.zh.md)）
+- **Safari 网页分块渲染异常 & `WebKit.GPU` 684 MB Jetsam 白屏**：`cn.bing.com` 等复杂网页会出现 `1024×1024` 暗灰/黑块瓦片，且浏览 10–60 秒后 `com.apple.WebKit.GPU` 易因 `MiniIOSurface` 缺少真 `VM_PURGABLE_VOLATILE` 回收与 selector 44（`IOSurfaceSetOwnershipIdentity`）触及 684 MB 高水位被杀。
+- **实验性高帧率开关（默认关闭）**：`fb_beat=0` + `pong_scanout_opt=1` 可将峰值推至 67 FPS，但开机 3.5–4.5 分钟后会触发 `backboardd` `281.7 ms` 硬件卡顿并白屏，默认配置已关闭以保证稳定性。
+- **Turnip GMEM（`pong_gmem=1`，默认关闭）**：当前 `userdata` 中的 Turnip 开启 GMEM 会引发红蓝通道高频频闪，默认保持 `pong_gmem=0`（`sysmem,nocb`）。
+- **Wi-Fi**：仅支持 Open 与 WPA2-Personal（不含 802.1X 企业网与纯 WPA3-SAE）；极少数冷启动可能停在 WPA 握手，在设置中开关一次 Wi-Fi 即可。
 - **12 GB 内存版**：当前内存表针对 8 GB 版；12 GB 版需自行用 `scripts/gen-liuqin-memory.py --dram ...` 重新生成。
 
 ## 与 UniXNU-pong 的主要差异

@@ -146,17 +146,17 @@ evidence = [
 id = "gpu"
 status = "device-verified"
 components = ["PongPlatform24"]
-paths = ["board.toml", "configs/liuqin_ipados18_defconfig", "drivers/PongAdreno", "drivers/AdrenoMetal"]
+paths = ["board.toml", "configs/liuqin_ipados18_defconfig", "drivers/PongAdreno", "drivers/PongMetal", "userland/ui_compat18.c", "docs/HANDOFF-2026-12.zh.md"]
 inputs = ["Adreno 730 GPU, GMU firmware, and liuqin-signed a730 ZAP firmware from stock vendor partition"]
-configuration = ["NativeAdreno + MiniIOMobileFramebuffer + AdrenoMetal enabled for iPadOS 18.7.10 (22H374) at native 1800x2880"]
-procedure = ["Stage liuqin's signed a730 ZAP firmware during packaging and boot with NativeAdreno enabled."]
-findings = ["SpringBoard, Settings, Safari and WebKit.GPU render smoothly with hardware acceleration on Adreno 730.", "Known minor issue: Spotlight triggers an occasional GPU error 0xe00002c2 without crashing the system."]
-completion = ["SpringBoard and core apps render through Adreno 730 GPU with stable frame delivery."]
-limits = ["Spotlight GPU error 0xe00002c2 remains to be investigated."]
-next_action = ["Investigate Spotlight GPU 0xe00002c2 once Wi-Fi throughput/stability optimization finishes."]
+configuration = ["NativeAdreno + MiniIOMobileFramebuffer + PongMetal enabled for iPadOS 18.7.10 (22H374) at native 1800x2880; pong_gpu_pwrlevel=4 (710 MHz, DDR=10), pong_gmem=0 (sysmem,nocb), interrupt-masked-debug-mode=0, sched_preemption_disable_debug_mode=0"]
+procedure = ["Stage liuqin's signed a730 ZAP firmware during packaging, keep max_pages=8 cache batching and expanded VA pool, and run with IOSurface explicit sync and OOM retry."]
+findings = ["max_pages=8, expanded GPU VA leases, and IOSurface explicit cache sync reduced [gpu cache] flush traffic 5.0x (279.3 -> 56.4 MiB/submit) on run 47310475626 with zero white-screen stalls.", "surfaceBuffer() OOM trim-and-retry rescued a live backboardd 1800x2880 OutOfMemory(Device) refusal.", "Experimental fb_beat=0 + scanout_opaque zero-flush reached 67 FPS peak but triggered a reproducible 281.7 ms backboardd GPU stall / white screen after 3.5-4.5 min (even at 710 MHz); both are now opt-in (pong_scanout_opt=1 / fb_beat=0) and off by default.", "Safari complex pages still exhibit blocky 1024x1024 dark/gray tiles and WebKit.GPU 684 MB Jetsam kills due to MiniIOSurface lacking true VM_PURGABLE_VOLATILE eviction and selector 44 (IOSurfaceSetOwnershipIdentity).", "Turnip GMEM (pong_gmem=1 / TU_DEBUG=nocb) causes red/blue channel flicker on the current userdata Turnip binary and stays off by default."]
+completion = ["SpringBoard and core apps render through Adreno 730 GPU with stable frame delivery and zero watchdog panics."]
+limits = ["Safari WebKit tile corruption and WebKit.GPU 684 MB Jetsam need MiniIOSurface purgeable/ownership fixes and SurfDiag capture on stable fb_beat=1.", "Experimental fb_beat=0 / pong_scanout_opt=1 need isolated bisecting for the 281.7 ms stall.", "Turnip GMEM requires a rebuilt/fixed libvulkan_freedreno.dylib."]
+next_action = ["Follow docs/HANDOFF-2026-12.zh.md: bisect fb_beat=0 vs pong_scanout_opt=1, capture pong_surf_diag=1 on cn.bing.com with WebKit.GPU exec_inject active, and implement MiniIOSurface VM_PURGABLE_VOLATILE + selector 44."]
 evidence = [
-  {kind = "source", reference = "configs/liuqin_ipados18_defconfig", result = "Enables NativeAdreno and PongAdreno platform support."},
-  {kind = "device", reference = "https://github.com/document97/UniXNU-liuqin/actions/runs/47274391177", result = "Verified NativeAdreno VA leases and MiniIOMobileFramebuffer hardware rendering in SpringBoard and Safari/WebKit on hardware.", command = "fastboot boot liuqin-xnu-initial.img", revision = "2caeaee1b738864218f6b8a0be17af7e88061773"}
+  {kind = "source", reference = "docs/HANDOFF-2026-12.zh.md", result = "Full Dec 2026 GPU/Metal/WebKit root-cause findings and handoff checklist."},
+  {kind = "device", reference = "https://github.com/document97/UniXNU-liuqin/actions/runs/47310475626", result = "Verified max_pages=8, expanded GPU VA pool, and 5.0x IOSurface explicit cache sync reduction on Xiaomi Pad 6 Pro via fastboot boot.", command = "fastboot boot liuqin-xnu-initial.img", revision = "7697ee3"}
 ]
 
 [[area]]

@@ -302,12 +302,25 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
  std::vector<NBBuffer *> gone; // declared before the lock: release after unlock
- std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+ std::unique_lock<std::mutex> lock(gSurfaceImportLock);
  if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ if(!handle) {
+  const char *error=nmb_last_error();
+  const bool oom=error && (strstr(error,"OutOfMemory") || strstr(error,"OutOfDeviceMemory") ||
+   strstr(error,"OutOfHostMemory") || strstr(error,"OUT_OF_DEVICE_MEMORY") || strstr(error,"OUT_OF_HOST_MEMORY"));
+  if(oom) {
+   pruneHeldImports(true,gone);
+   lock.unlock();
+   gone.clear();
+   if(gDevice)nmb_device_release_kept_memory(gDevice);
+   handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)surface);
+   lock.lock();
+  }
+ }
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.wrapped=base;
  if(key) {

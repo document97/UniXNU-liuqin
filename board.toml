@@ -177,7 +177,10 @@ kernel_args = [
   "pong_display=1",
   "interrupt-masked-debug-mode=0",
   "sched_preemption_disable_debug_mode=0",
-  "fb_beat=0",
+  # Experimental FPS tuning (currently causes a ~281.7ms backboardd GPU stall / white screen
+  # after 3.5-4.5 min on render3b-render6; keep disabled by default until bisected):
+  # "fb_beat=0",
+  # "pong_scanout_opt=1",
   "pong_gmem=0",
   "pong_touch=0",
   "liuqin_touch=1",
