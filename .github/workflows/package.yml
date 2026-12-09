@@ -100,7 +100,7 @@ env:
   PRELINK: ${{ inputs.prelink }}
   BOARD: liuqin
   CONFIG: liuqin_ipados18
-  STOCK_REPO: Document97/uefi-liuqin
+  STOCK_REPO: ${{ github.repository_owner }}/uefi-liuqin
   STOCK_RELEASE: stock-V14.0.9.0.TMYCNXM
   # Pinned: `release`, its steps and this repository's scripts/package.sh are one
   # interface. Move both together.
@@ -507,7 +507,7 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: Document97/uefi-liuqin
+          repository: ${{ github.repository_owner }}/uefi-liuqin
           ref: liuqin
           # The firmware tree the volume and the boot image are built from.
           path: uefi-liuqin
