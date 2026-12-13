@@ -156,7 +156,7 @@ limits = ["Safari WebKit tile corruption and WebKit.GPU 684 MB Jetsam need MiniI
 next_action = ["Follow docs/HANDOFF-2026-12.zh.md: bisect fb_beat=0 vs pong_scanout_opt=1, capture pong_surf_diag=1 on cn.bing.com with WebKit.GPU exec_inject active, and implement MiniIOSurface VM_PURGABLE_VOLATILE + selector 44."]
 evidence = [
   {kind = "source", reference = "docs/HANDOFF-2026-12.zh.md", result = "Full Dec 2026 GPU/Metal/WebKit root-cause findings and handoff checklist."},
-  {kind = "device", reference = "https://github.com/document97/UniXNU-liuqin/actions/runs/47310475626", result = "Verified max_pages=8, expanded GPU VA pool, and 5.0x IOSurface explicit cache sync reduction on Xiaomi Pad 6 Pro via fastboot boot.", command = "fastboot boot liuqin-xnu-initial.img", revision = "7697ee3"}
+  {kind = "device", reference = "https://github.com/document97/UniXNU-liuqin/actions/runs/47310475626", result = "Verified max_pages=8, expanded GPU VA pool, and 5.0x IOSurface explicit cache sync reduction on Xiaomi Pad 6 Pro via fastboot boot.", command = "fastboot boot liuqin-xnu-initial.img", revision = "7697ee32b3baf625d06ce56c0efcd2a39130e591"}
 ]
 
 [[area]]
